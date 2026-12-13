@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import time
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
@@ -86,8 +87,18 @@ class MeshPanel(QWidget):
             grid.addWidget(v, row, 1)
             self._vals[key] = v
 
+        self.alert = QLabel("")
+        self.alert.setWordWrap(True)
+        self.alert.setVisible(False)
+        self.alert.setStyleSheet("background:#fdecea;color:#a31515;font-weight:700;padding:6px;border-radius:4px")
         self.btn_status = QPushButton("בקש סטטוס עכשיו")
         self.btn_status.clicked.connect(self.status_requested.emit)
+        self.btn_copy = QPushButton("העתק מיקום")
+        self.btn_copy.clicked.connect(self._copy_pos)
+        self.btn_map = QPushButton("פתח מיקום במפה")
+        self.btn_map.setToolTip("פותח את OpenStreetMap בדפדפן עם הקואורדינטות האחרונות")
+        self.btn_map.clicked.connect(self._open_map)
+        self._pos: tuple[float, float] | None = None
 
         box = QGroupBox("פקודות דרך LoRa (חתומות; ה-Pi בודק ומבצע)")
         bl = QGridLayout(box)
@@ -122,12 +133,27 @@ class MeshPanel(QWidget):
         note.setObjectName("disclaimer")
         note.setWordWrap(True)
         lay = QVBoxLayout(self)
+        lay.addWidget(self.alert)
         lay.addLayout(grid)
-        lay.addWidget(self.btn_status)
+        btns = QHBoxLayout()
+        btns.addWidget(self.btn_status)
+        btns.addWidget(self.btn_copy)
+        btns.addWidget(self.btn_map)
+        lay.addLayout(btns)
         lay.addWidget(box)
         lay.addStretch(1)
         lay.addWidget(note)
         self.stale_s = 35.0
+
+    def _copy_pos(self) -> None:
+        if self._pos:
+            QGuiApplication.clipboard().setText(f"{self._pos[0]:.7f}, {self._pos[1]:.7f}")
+
+    def _open_map(self) -> None:
+        if self._pos:
+            lat, lon = self._pos
+            QDesktopServices.openUrl(QUrl(f"https://www.openstreetmap.org/?mlat={lat:.7f}&mlon={lon:.7f}"
+                                          f"#map=18/{lat:.7f}/{lon:.7f}"))
 
     def _set(self, key: str, text: str, stale: bool = False) -> None:
         lbl = self._vals[key]
@@ -140,12 +166,16 @@ class MeshPanel(QWidget):
             b.setEnabled(why is None)
         self.cmd_note.setText("" if why is None else f"פקודות לא זמינות: {why}")
 
-    def update_snapshot(self, snap: Snapshot, enabled: bool) -> None:
+    def update_snapshot(self, snap: Snapshot, active: bool, configured: bool = True) -> None:
         now = snap.now_mono
-        if not enabled:
+        self.btn_copy.setEnabled(False)
+        self.btn_map.setEnabled(False)
+        if not active:
             for k, _ in self.FIELDS:
                 self._set(k, "—")
-            self._set("radio", "LoRa לא מופעל (הגדרות → LoRa)")
+            self._set("radio", "LoRa מוגדר - יופעל בלחיצה על 'התחבר'" if configured
+                      else "LoRa לא מופעל (הגדרות → LoRa)")
+            self.alert.setVisible(False)
             return
         r = snap.get("mesh.radio")
         if r and isinstance(r.value, dict):
@@ -164,6 +194,7 @@ class MeshPanel(QWidget):
             for k in ("rx", "signal", "vehicle", "mode", "pos", "alt", "batt", "gps", "cell", "pi"):
                 self._set(k, "—")
             self._set("rx", "לא התקבלה טלמטריה")
+            self.alert.setVisible(False)
         else:
             t = o.value
             age = o.age(now)
@@ -177,6 +208,23 @@ class MeshPanel(QWidget):
             self._set("vehicle", ("HEARTBEAT טרי" if t.get("vehicle_link") else "אין HEARTBEAT טרי ב-Pi")
                       + (f" ({hb:.1f}s)" if hb is not None else ""), stale)
             self._set("mode", telem_summary(t, None), stale)
+            self._pos = (t["lat"], t["lon"]) if t.get("lat") is not None else self._pos
+            self.btn_copy.setEnabled(self._pos is not None)
+            self.btn_map.setEnabled(self._pos is not None)
+            lo, hi = t.get("alt_min_m"), t.get("alt_max_m")
+            if lo is not None and hi is not None:
+                self.alt.setRange(float(lo), float(hi))
+            # Cellular backup alert: LoRa is alive but the primary link looks down.
+            gcs_age = t.get("gcs_age_s")
+            cell_down = []
+            if t.get("lte") == 1:
+                cell_down.append("ממשק ה-LTE ב-Pi למטה")
+            if gcs_age is not None and gcs_age > 10:
+                cell_down.append(f"Mission Planner לא נראה ב-Pi כבר {gcs_age}s")
+            if not t.get("vehicle_link"):
+                cell_down.append("ה-Pi לא מקבל HEARTBEAT מבקר הטיסה")
+            self.alert.setVisible(bool(cell_down) and not stale)
+            self.alert.setText("⚠ " + " · ".join(cell_down) + " — LoRa הוא הקישור הפעיל" if cell_down else "")
             if t.get("lat") is not None:
                 self._set("pos", _ltr(f"{t['lat']:.6f}, {t['lon']:.6f}")
                           + (f" · כיוון {_ltr(round(t['heading_deg']))}°" if t.get("heading_deg") is not None else ""),
@@ -200,7 +248,9 @@ class MeshPanel(QWidget):
                               + ("לא נראה" if gcs is None else f"נראה לפני {_ltr(gcs)}s"), stale)
             temp = t.get("pi_temp_c")
             self._set("pi", (f"{_ltr(f'{temp:.1f}°C')}" if temp is not None else "?")
-                      + (" · פקודות מופעלות ב-Pi" if t.get("commands_enabled") else " · פקודות מושבתות ב-Pi"), stale)
+                      + (" · פקודות מופעלות ב-Pi" if t.get("commands_enabled") else " · פקודות מושבתות ב-Pi")
+                      + (f" · גובה מותר {_ltr(f'{lo:g}-{hi:g} m')}" if lo is not None and hi is not None else ""),
+                      stale)
         c = snap.get("mesh.cmd")
         if c and isinstance(c.value, dict):
             v = c.value

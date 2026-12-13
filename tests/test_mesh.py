@@ -260,10 +260,12 @@ class Rig:
         self.key = proto.new_key()
         self.air = FakeAir()
         pi_dev, gcs_dev = self.air.device(PI_NODE), self.air.device(GCS_NODE)
-        cfg = pimesh.MeshConfig(interval_s=0.5, commands_enabled=commands_enabled, status_min_gap_s=0.0)
+        cfg = pimesh.MeshConfig(interval_s=0.5, idle_interval_s=0.5, commands_enabled=commands_enabled,
+                                status_min_gap_s=0.0)
         self.svc = pimesh.MeshPiService(self.key, cfg, self.vehicle,
                                         pimesh.CommandExecutor(self.vehicle, self.limits),
-                                        pimesh.CounterFile(tmp_path / "counter"), sysfs_root=str(tmp_path))
+                                        pimesh.CounterFile(tmp_path / "counter"), sysfs_root=str(tmp_path),
+                                        session_file=tmp_path / "session")
         self.pi_radio = mt.MeshRadio(lambda: pi_dev, on_packet=self.svc.on_packet, name="pi-radio")
         self.store = ObservationStore(simulated=False)
         self.texts: list[dict] = []
@@ -322,8 +324,15 @@ def test_end_to_end_telemetry_status_and_flight_commands(rig):
 
     # disarm while already disarmed is harmless; RTL while disarmed is refused by the Pi
     assert rig.command(proto.CMD_RTL)["state"] == "PRECONDITION"
-    res = rig.command(proto.CMD_ARM_TAKEOFF, 31.0)
-    assert res["state"] == "BAD_ARG" and not rig.ap.armed       # beyond MESH_MAX_ALT
+    with pytest.raises(ValueError):                              # beyond MESH_MAX_ALT: refused on the laptop
+        rig.ground.send_command(proto.CMD_ARM_TAKEOFF, 31.0)
+    t = rig.store.get("mesh.telem").value                       # ... and on the Pi, if the laptop is bypassed
+    counter, _ = rig.ground._send(proto.T_COMMAND, proto.encode_command(
+        proto.Command(proto.CMD_ARM_TAKEOFF, 3100, t["pi_sid"], t["pi_seq"])), want_ack=True)
+    rig.ground._cmd = {"counter": counter, "cmd_name": "ARM_TAKEOFF", "results": [], "sent_wall": time.time()}
+    res = wait_for(lambda: (c := rig.store.get("mesh.cmd")) and c.value["counter"] == counter
+                   and c.value.get("final") and c.value, 10)
+    assert res["state"] == "BAD_ARG" and not rig.ap.armed
 
     res = rig.command(proto.CMD_ARM_TAKEOFF, 12.0)
     assert res["state"] == "OK", res
@@ -460,3 +469,90 @@ def test_simulation_mode_carries_lora_and_never_executes(tmp_path):
         assert st.load().mesh.last_counter > 0
     finally:
         ctl.disconnect()
+
+
+# ---------------------------------------------------------------------------- second-pass fixes
+def test_session_ids_increase_across_restarts(tmp_path):
+    f = tmp_path / "session"
+    a = pimesh.next_session_id(f)
+    b = pimesh.next_session_id(f)
+    assert b == a + 1 and a >= int(time.time()) - 5
+    f.write_text("4000000000")
+    assert pimesh.next_session_id(f) == 4000000001
+
+
+def test_laptop_rejects_packets_from_an_older_pi_session():
+    key = proto.new_key()
+    store = ObservationStore(simulated=False)
+    g = MeshGround(store, SessionLog(), key=key, radio_factory=lambda **cb: None)
+
+    def rx(sid, seq):
+        body = proto.encode_telem(proto.Telem(vehicle_link=True, armed=False, rel_alt_m=float(sid % 100)))
+        g._on_packet(mt.RxPacket(1, 2, 0, mt.PORT_PRIVATE, proto.pack(key, proto.T_TELEM, sid, seq, body),
+                                 seq, None, 1.0, -90, 3, 3))
+    rx(1000, 5)
+    rx(1001, 1)                                   # Pi restarted: newer session accepted
+    assert store.get("mesh.telem").value["pi_sid"] == 1001 and g.stats["pi_restarts"] == 1
+    rx(1000, 99)                                  # replay from the old session: rejected
+    assert store.get("mesh.telem").value["pi_sid"] == 1001 and g.stats["old_session"] == 1
+    rx(1001, 1)                                   # duplicate within the session
+    assert g.stats["duplicates"] == 1
+
+
+def test_altitude_limits_travel_in_telemetry_and_are_enforced_on_the_laptop(rig):
+    rig.wait_vehicle()
+    t = rig.telem()
+    assert (t["alt_min_m"], t["alt_max_m"]) == (2, 30)
+    rig.wait_fresh()
+    with pytest.raises(ValueError):
+        rig.ground.send_command(proto.CMD_ARM_TAKEOFF, 45.0)
+    assert not rig.ap.armed
+
+
+def test_second_command_while_one_runs_is_busy_not_queued(rig):
+    rig.wait_vehicle()
+    gate = threading.Event()
+    real = rig.svc.executor.execute
+
+    def slow(c, counter):
+        gate.wait(5)
+        return real(c, counter)
+    rig.svc.executor.execute = slow
+    rig.wait_fresh()
+    first = rig.ground.send_command(proto.CMD_DISARM)
+    assert wait_for(lambda: rig.svc._busy.is_set(), 5)
+    rig.ground._cmd["sent_wall"] -= 10            # past the laptop's double-click guard
+    second = rig.ground.send_command(proto.CMD_RTL)
+    res = wait_for(lambda: (c := rig.store.get("mesh.cmd")) and c.value["counter"] == second
+                   and c.value.get("final") and c.value, 10)
+    assert res["state"] == "BUSY"
+    gate.set()
+    assert first < second
+
+
+def test_refused_arm_reports_prearm_reason(rig):
+    rig.wait_vehicle()
+    rig.ap.refuse_arm = True
+    rig.ap.prearm_texts = ["PreArm: Compass not calibrated"]
+    orig = rig.ap._flight_command
+
+    def with_text(ap, m):
+        if m.command == 400 and int(m.param1) == 1:
+            ap.statustext_send(2, b"PreArm: Compass not calibrated", 0, 0)
+        orig(ap, m)
+    rig.ap._flight_command = with_text
+    res = rig.command(proto.CMD_ARM_TAKEOFF, 10.0)
+    assert res["state"] == "FC_REJECTED" and "Compass not calibrated" in res["results"][-1]["text"]
+    assert not rig.ap.armed
+
+
+def test_failed_radio_send_does_not_consume_a_sequence_number(tmp_path):
+    class DeadRadio:
+        ready = True
+
+        def send_private(self, *a, **k):
+            raise ConnectionError("unplugged")
+    svc = pimesh.MeshPiService(proto.new_key(), pimesh.MeshConfig(), None,
+                               pimesh.CommandExecutor(None, pimesh.Limits()), pimesh.CounterFile(tmp_path / "c"))
+    svc.radio = DeadRadio()
+    assert svc._send(proto.T_TEXT, proto.encode_text(4, "x")) is None and svc.seq == 0

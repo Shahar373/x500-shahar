@@ -38,7 +38,8 @@ MESH_PORT=""                 # /dev/serial/by-id/... of the T-Echo (x500-mesh --
 MESH_CHANNEL=0               # Meshtastic channel index (a private channel with its own PSK on both radios)
 MESH_DEST=""                 # node id of the laptop's T-Echo, e.g. !a1b2c3d4; empty = broadcast on the channel
 MESH_PEER=""                 # accept laptop packets only from this node id (optional; packets are signed anyway)
-MESH_INTERVAL=10             # seconds between telemetry packets (min 3; mind LoRa airtime / duty cycle)
+MESH_INTERVAL=10             # seconds between telemetry packets while armed (min 3; mind LoRa airtime / duty cycle)
+MESH_INTERVAL_IDLE=30        # ... while disarmed (a status request always gets an immediate answer)
 MESH_KEY_FILE="/etc/x500/mesh.key"   # shared HMAC key: sudo x500-mesh --set-key (root, mode 600)
 MESH_COMMANDS=0              # 1 = accept the signed LoRa commands (RTL/LAND/BRAKE/LOITER/DISARM/ARM+TAKEOFF/SET_ALT)
 MESH_MIN_ALT=2               # metres, relative to home: limits for ARM+TAKEOFF and SET_ALT

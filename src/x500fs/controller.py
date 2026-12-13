@@ -113,6 +113,8 @@ class Controller:
 
     def apply_settings(self, new: Settings) -> None:
         """Replace settings (from the settings dialog). Requires reconnect to take effect."""
+        # The dialog edited a copy taken earlier; the LoRa counter may have advanced meanwhile.
+        new.mesh.last_counter = max(new.mesh.last_counter, self.settings.mesh.last_counter)
         self.settings = new
         self.save_settings()
         self.load_profile()

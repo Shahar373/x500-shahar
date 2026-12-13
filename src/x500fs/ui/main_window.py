@@ -350,7 +350,8 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def _on_statustext(self, item: dict) -> None:
-        self.messages.add(item.get("t_wall", time.time()), "בקר טיסה", severity_name(item), item.get("text", ""),
+        src = "בקר טיסה (LoRa)" if item.get("source") == "LoRa" else "בקר טיסה"
+        self.messages.add(item.get("t_wall", time.time()), src, severity_name(item), item.get("text", ""),
                           ltr_text=True)
 
     def _on_notice(self, level: str, text: str) -> None:
@@ -424,7 +425,7 @@ class MainWindow(QMainWindow):
         self.telemetry.update_snapshot(snap, ctl.session.rtt.summary(), video)
         self.video.update_pipeline(snap, video, ctl.simulation)
         self.mesh.stale_s = ctl.settings.mesh.stale_after_s
-        self.mesh.update_snapshot(snap, ctl.mesh_active())
+        self.mesh.update_snapshot(snap, ctl.mesh_active(), ctl.settings.mesh.enabled)
         self.mesh.set_commands_state(ctl.mesh_active(), ctl.mesh_command_ready())
         if self._events_session is not ctl.session:
             self._events_session = ctl.session

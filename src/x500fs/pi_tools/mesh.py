@@ -289,6 +289,13 @@ class CommandExecutor:
         if not self._wait_hb(lambda hb: hb.get("custom_mode") == mode, self.wait_s):
             raise _Refuse(proto.R_FC_REJECTED, f"mode change to {name} acknowledged but not reported in HEARTBEAT")
 
+    def _prearm_reasons(self, since: float) -> str:
+        """ArduPilot explains a refused arm in PreArm:/Arm: STATUSTEXT; forward the first ones."""
+        time.sleep(0.3)
+        ingest = getattr(self.v, "ingest", None)
+        texts = ingest.prearm_since(since - 0.5) if ingest else []
+        return (" · " + " | ".join(texts[:2])) if texts else ""
+
     def _alt(self, c: proto.Command) -> float:
         alt = c.arg / 100.0
         if not self.limits.min_alt_m <= alt <= self.limits.max_alt_m:
@@ -340,7 +347,11 @@ class CommandExecutor:
             if fix is None or fix < 3:
                 raise _Refuse(proto.R_PRECONDITION, f"no 3D GPS fix (fix_type={fix})")
             self._set_mode("GUIDED")
-            self._cmd(MAV_CMD_COMPONENT_ARM_DISARM, 1, 0)
+            t_arm = time.monotonic()
+            try:
+                self._cmd(MAV_CMD_COMPONENT_ARM_DISARM, 1, 0)
+            except _Refuse as r:
+                raise _Refuse(r.code, r.text + self._prearm_reasons(t_arm), r.mav) from None
             if not self._wait_hb(lambda hb: P.is_armed(hb) is True, self.wait_s):
                 raise _Refuse(proto.R_FC_REJECTED, "arm acknowledged but HEARTBEAT not armed")
             try:
@@ -402,13 +413,33 @@ class CounterFile:
         return True
 
 
+def next_session_id(path: Path | None) -> int:
+    """Increasing per start (persisted), never below wall-clock seconds: the laptop can reject
+    packets replayed from an older x500-mesh session."""
+    stored = 0
+    if path is not None:
+        try:
+            stored = int(Path(path).read_text().strip() or 0)
+        except (OSError, ValueError):
+            stored = 0
+    sid = max(stored + 1, int(time.time())) & 0xFFFFFFFF
+    if path is not None:
+        try:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text(str(sid))
+        except OSError as e:
+            log.warning("cannot persist the session id: %s", e)
+    return sid
+
+
 # ---------------------------------------------------------------------------- service
 @dataclass
 class MeshConfig:
     channel: int = 0
     dest: int = mt.BROADCAST
     peer: int | None = None              # accept laptop packets only from this radio (optional)
-    interval_s: float = 10.0
+    interval_s: float = 10.0             # while armed (or vehicle state unknown)
+    idle_interval_s: float = 30.0        # disarmed: saves airtime / duty cycle
     commands_enabled: bool = False
     telem_max_age_s: float = 60.0        # a command must reference telemetry sent within this window
     status_min_gap_s: float = 3.0
@@ -419,15 +450,17 @@ class MeshConfig:
 
 class MeshPiService:
     def __init__(self, key: bytes, cfg: MeshConfig, vehicle, executor: CommandExecutor, counter: CounterFile,
-                 *, sysfs_root: str = "/"):
+                 *, sysfs_root: str = "/", session_file: Path | None = None, limits: Limits | None = None):
         self.key = key
         self.cfg = cfg
         self.v = vehicle
         self.executor = executor
         self.counter = counter
+        self.limits = limits or executor.limits
         self.sysfs = Path(sysfs_root)
-        self.sid = proto.new_session_id()
+        self.sid = next_session_id(session_file)
         self.seq = 0
+        self._tx_lock = threading.Lock()
         self.radio: mt.MeshRadio | None = None
         self.sent_telem: dict[int, float] = {}
         self.stats = {"rx": 0, "bad_tag": 0, "replay": 0, "commands": 0, "status_req": 0}
@@ -435,21 +468,32 @@ class MeshPiService:
         self._cmds: queue.Queue = queue.Queue(maxsize=1)
         self._busy = threading.Event()
         self._last_status = 0.0
+        self._last_armed: bool | None = None
         self._last_text = 0.0
         self._stop = threading.Event()
 
     # -- outgoing ---------------------------------------------------------
     def _send(self, ptype: int, body: bytes, want_ack: bool = False) -> int | None:
-        if self.radio is None or not self.radio.ready:
+        """Called from the radio, command and main threads: the sequence number is taken under a
+        lock and only consumed when the radio accepted the packet (no false 'lost' on the laptop)."""
+        radio = self.radio
+        if radio is None or not radio.ready:
             return None
-        self.seq += 1
-        pkt = proto.pack(self.key, ptype, self.sid, self.seq, body)
-        try:
-            self.radio.send_private(pkt, to=self.cfg.dest, channel=self.cfg.channel, want_ack=want_ack)
-        except ConnectionError as e:
-            log.warning("LoRa send failed: %s", e)
-            return None
-        return self.seq
+        with self._tx_lock:
+            seq = self.seq + 1
+            pkt = proto.pack(self.key, ptype, self.sid, seq, body)
+            try:
+                radio.send_private(pkt, to=self.cfg.dest, channel=self.cfg.channel, want_ack=want_ack)
+            except ConnectionError as e:
+                log.warning("LoRa send failed: %s", e)
+                return None
+            self.seq = seq
+            if ptype == proto.T_TELEM:
+                now = time.monotonic()
+                self.sent_telem[seq] = now
+                for k in [k for k, ts in self.sent_telem.items() if now - ts > self.cfg.telem_max_age_s * 2]:
+                    del self.sent_telem[k]
+            return seq
 
     def _read(self, rel: str) -> str | None:
         try:
@@ -472,13 +516,9 @@ class MeshPiService:
     def send_telem(self, reply_to: int = 0) -> int | None:
         t = telem_mod.build(self.v.snapshot(), commands_enabled=self.cfg.commands_enabled, reply_to=reply_to,
                             **self.local_status())
-        seq = self._send(proto.T_TELEM, proto.encode_telem(t))
-        if seq is not None:
-            now = time.monotonic()
-            self.sent_telem[seq] = now
-            for k in [k for k, ts in self.sent_telem.items() if now - ts > self.cfg.telem_max_age_s * 2]:
-                del self.sent_telem[k]
-        return seq
+        t.alt_min_m, t.alt_max_m = self.limits.min_alt_m, self.limits.max_alt_m
+        self._last_armed = t.armed
+        return self._send(proto.T_TELEM, proto.encode_telem(t))
 
     def send_result(self, r: proto.CmdResult) -> None:
         self._send(proto.T_CMD_RESULT, proto.encode_result(r), want_ack=True)
@@ -536,7 +576,8 @@ class MeshPiService:
             self.send_result(proto.CmdResult(pkt.seq, c.cmd, proto.R_DISABLED, None,
                                              "commands are disabled on the Pi (MESH_COMMANDS=0)"))
             return
-        sent = self.sent_telem.get(c.ref_seq) if c.ref_sid == self.sid else None
+        with self._tx_lock:
+            sent = self.sent_telem.get(c.ref_seq) if c.ref_sid == self.sid else None
         if sent is None or time.monotonic() - sent > self.cfg.telem_max_age_s:
             self.send_result(proto.CmdResult(pkt.seq, c.cmd, proto.R_STALE, None,
                                              "the command refers to telemetry that is too old or from before a "
@@ -545,11 +586,14 @@ class MeshPiService:
         if c.cmd not in proto.COMMANDS:
             self.send_result(proto.CmdResult(pkt.seq, c.cmd, proto.R_BAD_ARG, None, "unknown command"))
             return
-        try:
-            self._cmds.put_nowait((c, pkt.seq))
-        except queue.Full:
-            self.send_result(proto.CmdResult(pkt.seq, c.cmd, proto.R_BUSY, None, "another command is running"))
+        # One command at a time, never queued behind another: a command that waited could run
+        # in a vehicle state the operator no longer sees. The operator re-sends if still needed.
+        if self._busy.is_set():
+            self.send_result(proto.CmdResult(pkt.seq, c.cmd, proto.R_BUSY, None,
+                                             "another command is still running - try again"))
             return
+        self._busy.set()
+        self._cmds.put_nowait((c, pkt.seq))
         self.send_result(proto.CmdResult(pkt.seq, c.cmd, proto.R_RECEIVED, None, "executing"))
 
     # -- loops -------------------------------------------------------------
@@ -559,7 +603,10 @@ class MeshPiService:
                 c, counter = self._cmds.get(timeout=0.5)
             except queue.Empty:
                 continue
-            res = self.executor.execute(c, counter)
+            try:
+                res = self.executor.execute(c, counter)
+            finally:
+                self._busy.clear()
             log.info("command %s -> %s %s", c.name, res.result_name, res.text)
             self.send_result(res)
             self.send_telem()
@@ -570,7 +617,8 @@ class MeshPiService:
         last = 0.0
         while not self._stop.is_set():
             now = time.monotonic()
-            if radio.ready and now - last >= self.cfg.interval_s:
+            interval = self.cfg.idle_interval_s if self._last_armed is False else self.cfg.interval_s
+            if radio.ready and now - last >= interval:
                 last = now
                 self.send_telem()
             if radio.ready and now - self._last_text >= self.cfg.text_min_gap_s:
@@ -634,6 +682,7 @@ def config_from(conf: dict) -> tuple[MeshConfig, Limits]:
     cfg = MeshConfig(channel=int(f("MESH_CHANNEL", 0)), dest=dest,
                      peer=mt.parse_node_id(conf.get("MESH_PEER") or ""),
                      interval_s=max(3.0, f("MESH_INTERVAL", 10.0)),
+                     idle_interval_s=max(3.0, f("MESH_INTERVAL_IDLE", 30.0)),
                      commands_enabled=(conf.get("MESH_COMMANDS") or "0").strip() == "1",
                      telem_max_age_s=max(10.0, f("MESH_CMD_MAX_TELEM_AGE", 60.0)),
                      lte_if=conf.get("LTE_IF") or "eth1", tailscale_if=conf.get("TAILSCALE_IF") or "tailscale0")
@@ -668,7 +717,7 @@ def main(argv=None) -> int:
         print(f"x500-mesh: configuration error: {e}", file=sys.stderr)
         return 2
     summary = (f"port={port} channel={cfg.channel} dest={mt.node_str(cfg.dest)} peer={mt.node_str(cfg.peer)} "
-               f"interval={cfg.interval_s:g}s commands={'ENABLED' if cfg.commands_enabled else 'disabled'} "
+               f"interval={cfg.interval_s:g}s/idle {cfg.idle_interval_s:g}s commands={'ENABLED' if cfg.commands_enabled else 'disabled'} "
                f"alt={limits.min_alt_m:g}..{limits.max_alt_m:g}m key={proto.key_fingerprint(key)}")
     if args.check:
         print("OK " + summary)
@@ -682,8 +731,9 @@ def main(argv=None) -> int:
     vehicle = VehicleLink(lambda: TcpStream(host, mport), sysid=int(conf["MAVLINK_SYSID"]),
                           compid=int(conf.get("MESH_COMPID") or 27), target_sysid=int(conf["TARGET_SYSID"] or 0),
                           limits=limits, on_text=lambda item: svc_holder["svc"].on_vehicle_text(item))
-    svc = MeshPiService(key, cfg, vehicle, CommandExecutor(vehicle, limits),
-                        CounterFile(Path(conf.get("MESH_STATE_DIR") or "/var/lib/x500-mesh") / "counter"))
+    state_dir = Path(conf.get("MESH_STATE_DIR") or "/var/lib/x500-mesh")
+    svc = MeshPiService(key, cfg, vehicle, CommandExecutor(vehicle, limits), CounterFile(state_dir / "counter"),
+                        session_file=state_dir / "session", limits=limits)
     svc_holder["svc"] = svc
 
     def on_status(st: dict) -> None:

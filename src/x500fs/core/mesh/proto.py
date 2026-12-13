@@ -178,7 +178,7 @@ def unpack(key: bytes, payload: bytes) -> Packet:
 
 
 # ---------------------------------------------------------------------------- telemetry
-_TELEM = struct.Struct("<HBBHiihHHhHbhBBHBhBHI")
+_TELEM = struct.Struct("<HBBHiihHHhHbhBBHBhBHIBB")
 _U16_NA = 0xFFFF
 _I16_NA = -0x8000
 _U8_NA = 0xFF
@@ -210,6 +210,8 @@ class Telem:
     gcs_age_s: int | None = None           # seconds since a GCS HEARTBEAT was last seen on the router
     commands_enabled: bool = False
     reply_to: int = 0                      # STATUS_REQ counter this answers, 0 = periodic
+    alt_min_m: float | None = None         # the Pi's MESH_MIN_ALT / MESH_MAX_ALT (commands outside are refused)
+    alt_max_m: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -250,6 +252,8 @@ def encode_telem(t: Telem) -> bytes:
         t.lte if t.lte in LTE_NAMES else 0,
         _opt(t.gcs_age_s, 1, 0, _U16_NA, _U16_NA),
         t.reply_to & 0xFFFFFFFF,
+        0 if t.alt_min_m is None else _clamp(t.alt_min_m, 1, 255),
+        0 if t.alt_max_m is None else _clamp(t.alt_max_m, 1, 255),
     )
 
 
@@ -257,7 +261,7 @@ def decode_telem(body: bytes) -> Telem:
     if len(body) != _TELEM.size:
         raise ProtoError(f"TELEM body must be {_TELEM.size} bytes, got {len(body)}")
     (flags, mode, sstat, hb_age, lat, lon, alt, gs, hdg, climb, bmv, bpct, bca, fix, sats, ekf, landed,
-     temp, lte, gcs_age, reply) = _TELEM.unpack(body)
+     temp, lte, gcs_age, reply, amin, amax) = _TELEM.unpack(body)
     pos = bool(flags & F_POS_VALID)
     return Telem(
         vehicle_link=bool(flags & F_VEHICLE_LINK),
@@ -284,6 +288,8 @@ def decode_telem(body: bytes) -> Telem:
         gcs_age_s=None if gcs_age == _U16_NA else gcs_age,
         commands_enabled=bool(flags & F_COMMANDS_ENABLED),
         reply_to=reply,
+        alt_min_m=amin or None,
+        alt_max_m=amax or None,
     )
 
 

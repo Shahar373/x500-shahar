@@ -50,9 +50,10 @@ class MeshGround:
         self.pi_sid: int | None = None
         self.pi_seq = 0
         self.stats = {"rx": 0, "telem": 0, "lost": 0, "bad_tag": 0, "no_key": 0, "foreign": 0, "duplicates": 0,
-                      "pi_restarts": 0, "status_requests": 0, "commands": 0}
+                      "old_session": 0, "pi_restarts": 0, "status_requests": 0, "commands": 0}
         self._status_req: dict[int, float] = {}
         self._cmd: dict | None = None
+        self._radio_state: str | None = None
 
     # ------------------------------------------------------------------
     def _put(self, key, value) -> None:
@@ -77,6 +78,9 @@ class MeshGround:
     # ------------------------------------------------------------------ incoming
     def _on_status(self, st: dict) -> None:
         self._put("mesh.radio", dict(st))
+        if st.get("state") == self._radio_state:
+            return                      # log transitions only (a missing radio retries every few seconds)
+        self._radio_state = st.get("state")
         if st.get("state") == "ready":
             self.session.event("info", "lora", f"מכשיר ה-LoRa מוכן ({st.get('my_node_str')})")
         elif st.get("state") in ("failed", "lost") and st.get("error"):
@@ -107,6 +111,11 @@ class MeshGround:
         if pkt.ptype not in proto.FROM_PI:
             return
         with self._lock:
+            if self.pi_sid is not None and pkt.sid < self.pi_sid:
+                # x500-mesh session ids only increase: this is a packet replayed from an older session.
+                self.stats["old_session"] += 1
+                self._publish_stats()
+                return
             if pkt.sid != self.pi_sid:
                 if self.pi_sid is not None:
                     self.stats["pi_restarts"] += 1
@@ -213,8 +222,10 @@ class MeshGround:
         if not o.value.get("commands_enabled"):
             return "פקודות מושבתות ב-Pi (MESH_COMMANDS=0)"
         with self._lock:
-            if self._cmd is not None and not self._cmd.get("final") and time.time() - self._cmd["sent_wall"] < 30:
-                return "פקודה קודמת עדיין מתבצעת"
+            # Short guard against a double click only. A lost result must never block an urgent
+            # command for long; if the Pi is still busy it answers BUSY.
+            if self._cmd is not None and not self._cmd.get("final") and time.time() - self._cmd["sent_wall"] < 5:
+                return "פקודה קודמת נשלחה לפני פחות מ-5 שניות"
         return None
 
     def send_command(self, cmd: int, alt_m: float | None = None) -> int:
@@ -227,6 +238,10 @@ class MeshGround:
         if cmd in proto.COMMANDS_WITH_ALT:
             if alt_m is None:
                 raise ValueError("altitude required")
+            o = self.store.get("mesh.telem")
+            lo, hi = o.value.get("alt_min_m"), o.value.get("alt_max_m")
+            if lo is not None and hi is not None and not lo <= alt_m <= hi:
+                raise ValueError(f"הגובה {alt_m:g} מ' מחוץ לטווח שמוגדר ב-Pi ({lo:g}-{hi:g} מ')")
             arg = int(round(alt_m * 100))
         o = self.store.get("mesh.telem")
         c = proto.Command(cmd, arg, o.value["pi_sid"], o.value["pi_seq"])
@@ -300,6 +315,7 @@ class SimMeshRadio:
     def _telem(self, reply_to: int = 0) -> None:
         t = telem_mod.build(self.store.snapshot(), lte=2, tailscale_up=True, pi_temp_c=52.0,
                             commands_enabled=True, reply_to=reply_to)
+        t.alt_min_m, t.alt_max_m = 2, 30
         self._emit(proto.T_TELEM, proto.encode_telem(t))
 
     def send_private(self, payload: bytes, *, to: int = mt.BROADCAST, channel: int = 0,

@@ -489,6 +489,9 @@ def link_lora_peer(ctx, cfg):
     problems = []
     if st.get("bad_tag"):
         problems.append(f"{st['bad_tag']} חבילות עם חתימה שגויה (מפתח אחר או ניסיון התחזות)")
+    if st.get("old_session"):
+        problems.append(f"{st['old_session']} חבילות חתומות מסשן קודם של x500-mesh נדחו (שידור חוזר, "
+                        "או שעון ה-Pi חזר אחורה - התנתק והתחבר מחדש)")
     if not t.get("vehicle_link"):
         problems.append("ה-Pi מדווח שאין לו HEARTBEAT טרי מבקר הטיסה")
     if warn_rssi is not None and radio.get("rssi") is not None and radio["rssi"] < warn_rssi:

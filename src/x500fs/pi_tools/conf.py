@@ -35,6 +35,7 @@ DEFAULTS = {
     "MESH_DEST": "",
     "MESH_PEER": "",
     "MESH_INTERVAL": "10",
+    "MESH_INTERVAL_IDLE": "30",
     "MESH_KEY_FILE": "/etc/x500/mesh.key",
     "MESH_COMMANDS": "0",
     "MESH_MIN_ALT": "2",
