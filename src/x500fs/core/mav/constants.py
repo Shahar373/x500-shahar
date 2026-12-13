@@ -156,6 +156,7 @@ MSG_IDS = {
     "HOME_POSITION": 242,
     "ATTITUDE": 30,
     "VFR_HUD": 74,
+    "EXTENDED_SYS_STATE": 245,   # landed_state (used by the LoRa command preconditions on the Pi)
 }
 
 FIRMWARE_VERSION_TYPES = {0: "dev", 64: "alpha", 128: "beta", 192: "rc", 255: "official"}

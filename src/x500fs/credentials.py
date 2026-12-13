@@ -83,3 +83,8 @@ def backend_name() -> str:
         return type(_keyring().get_keyring()).__name__
     except Exception as e:  # noqa: BLE001
         return f"unavailable ({type(e).__name__})"
+
+
+def mesh_key_id() -> str:
+    """HMAC key shared with x500-mesh on the Pi (64 hex characters)."""
+    return _key("lora-mesh-key", "default")

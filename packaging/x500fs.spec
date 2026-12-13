@@ -22,6 +22,7 @@ hiddenimports = collect_submodules("x500fs") + [
     "pymavlink.dialects.v20.ardupilotmega",
     "keyring.backends.Windows",
     "imageio_ffmpeg.binaries",
+    "serial", "serial.tools.list_ports",   # LoRa T-Echo (imported lazily)
 ]
 
 a = Analysis(

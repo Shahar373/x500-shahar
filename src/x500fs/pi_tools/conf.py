@@ -29,6 +29,19 @@ DEFAULTS = {
     "WATCHDOG_EXPECTED": "15s",
     "LINK_PATH": "wifi",
     "EXPECTED_HOSTNAME": "x500pi",
+    # LoRa backup link (x500-mesh, Meshtastic T-Echo on USB)
+    "MESH_PORT": "",
+    "MESH_CHANNEL": "0",
+    "MESH_DEST": "",
+    "MESH_PEER": "",
+    "MESH_INTERVAL": "10",
+    "MESH_KEY_FILE": "/etc/x500/mesh.key",
+    "MESH_COMMANDS": "0",
+    "MESH_MIN_ALT": "2",
+    "MESH_MAX_ALT": "30",
+    "MESH_CMD_MAX_TELEM_AGE": "60",
+    "MESH_COMPID": "27",
+    "MESH_STATE_DIR": "/var/lib/x500-mesh",
 }
 
 

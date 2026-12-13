@@ -1,0 +1,18 @@
+#!/bin/bash
+# x500-mesh - LoRa (Meshtastic T-Echo) backup link: telemetry to the laptop and, only with
+# MESH_COMMANDS=1, signed commands (see docs/mesh.md). Runs with the Pi venv Python (pymavlink).
+#   x500-mesh --check        validate /etc/x500/x500.conf and the key, then exit
+#   x500-mesh --list-ports   list /dev/serial/by-id
+#   sudo x500-mesh --set-key  paste the key shown by the desktop app (stdin)
+CONF="${X500_CONF:-/etc/x500/x500.conf}"
+PY=""
+[ -r "$CONF" ] && PY=$(sed -nE 's/^X500_VENV_PYTHON="?([^"#]*)"?.*/\1/p' "$CONF" | tail -1 | tr -d ' ')
+case "$PY" in *PI_USER*|*NOT_CONFIGURED*) PY="" ;; esac
+if [ -z "$PY" ] || [ ! -x "$PY" ]; then
+    case " $* " in
+        *" --set-key "*|*" --list-ports "*) PY=python3 ;;
+        *) echo "x500-mesh: X500_VENV_PYTHON is not set (or not executable) in $CONF." >&2; exit 2 ;;
+    esac
+fi
+export PYTHONPATH="${X500FS_LIB:-/opt/x500fs/lib}${PYTHONPATH:+:$PYTHONPATH}"
+exec "$PY" -m x500fs.pi_tools.mesh "$@"

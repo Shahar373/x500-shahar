@@ -14,7 +14,9 @@ from PySide6.QtWidgets import (
 )
 
 from .. import credentials
+from ..core.mesh import proto as mesh_proto
 from ..settings import SRT_PROFILES, Settings
+from ..transport import meshtastic as mt
 from ..sim.simulator import SCENARIOS
 
 LINK_PATHS = [("wifi", "Wi-Fi"), ("tailscale", "Tailscale"), ("lte", "LTE (דרך Tailscale)")]
@@ -72,7 +74,7 @@ class SettingsDialog(QDialog):
         tabs = QTabWidget()
         # Every tab scrolls, so the dialog (and its Save button) always fits on small screens.
         for builder, title in ((self._tab_connection, "חיבור"), (self._tab_mavlink, "MAVLink"),
-                               (self._tab_video, "וידאו"), (self._tab_pi, "Pi"),
+                               (self._tab_video, "וידאו"), (self._tab_pi, "Pi"), (self._tab_mesh, "LoRa"),
                                (lambda: self._tab_general(config_dir, profiles_dir), "כללי וסימולציה")):
             area = QScrollArea()
             area.setWidgetResizable(True)
@@ -175,6 +177,107 @@ class SettingsDialog(QDialog):
         f.addRow(self.prearm_diag)
         f.addRow(info)
         return w
+
+    def _tab_mesh(self):
+        m = self.s.mesh
+        w = QWidget()
+        f = QFormLayout(w)
+        self.mesh_on = QCheckBox("הפעל קישור LoRa (Meshtastic T-Echo מחובר ב-USB למחשב)")
+        self.mesh_on.setChecked(m.enabled)
+        self.mesh_port = QComboBox()
+        self.mesh_port.setEditable(True)
+        self.mesh_port.setLayoutDirection(Qt.LeftToRight)
+        for p in mt.list_ports():
+            self.mesh_port.addItem(f"{p['device']}  {p['description']} {p['vid_pid']}".strip(), p["device"])
+        self.mesh_port.setEditText(m.port)
+        self.mesh_channel = _spin(m.channel, 0, 7)
+        self.mesh_dest = _ltr_edit(m.dest_node, "!a1b2c3d4 (ריק = שידור בערוץ)")
+        self.mesh_peer = _ltr_edit(m.peer_node, "!a1b2c3d4 (לא חובה)")
+        self.mesh_stale = _dspin(m.stale_after_s, 5, 600, 5)
+        self.mesh_cmds = QCheckBox("הצג כפתורי פקודה (RTL / LAND / BRAKE / LOITER / DISARM / חימוש+המראה / שינוי גובה)")
+        self.mesh_cmds.setChecked(m.commands_enabled)
+        self.mesh_key_lbl = QLabel("")
+        gen = QPushButton("צור מפתח חדש…")
+        gen.clicked.connect(self._mesh_gen_key)
+        enter = QPushButton("הזן מפתח קיים…")
+        enter.clicked.connect(self._mesh_enter_key)
+        kb = QHBoxLayout()
+        kb.addWidget(gen)
+        kb.addWidget(enter)
+        info = QLabel("שני מכשירי ה-T-Echo צריכים להיות באותו ערוץ פרטי של Meshtastic (שם ו-PSK משלכם, לא LongFast "
+                      "הציבורי). כל חבילה נחתמת במפתח המשותף (HMAC) עם מונה נגד שידור חוזר. ה-Pi מבצע פקודות רק אם "
+                      "MESH_COMMANDS=1 ב-/etc/x500/x500.conf, בודק את מצב הרחפן, ומחזיר את תשובת בקר הטיסה. "
+                      "פרטים: docs/mesh.md.")
+        info.setWordWrap(True)
+        info.setObjectName("disclaimer")
+        f.addRow(self.mesh_on)
+        f.addRow("פורט טורי (COM)", self.mesh_port)
+        f.addRow("ערוץ Meshtastic (אינדקס)", self.mesh_channel)
+        f.addRow("node של ה-T-Echo ב-Pi", self.mesh_dest)
+        f.addRow("קבל רק מ-node", self.mesh_peer)
+        f.addRow("טלמטריה נחשבת ישנה אחרי (שניות)", self.mesh_stale)
+        f.addRow(self.mesh_cmds)
+        f.addRow("מפתח משותף", self.mesh_key_lbl)
+        f.addRow(kb)
+        f.addRow(info)
+        self._refresh_mesh_key()
+        return w
+
+    def _refresh_mesh_key(self):
+        raw = credentials.get(credentials.mesh_key_id())
+        try:
+            key = mesh_proto.parse_key(raw) if raw else None
+        except mesh_proto.ProtoError:
+            key = None
+        self.mesh_key_lbl.setText("לא שמור" if key is None else
+                                  f"שמור במנהל האישורים · טביעה \u2066{mesh_proto.key_fingerprint(key)}\u2069")
+
+    def _mesh_store_key(self, key: bytes) -> bool:
+        try:
+            credentials.set(credentials.mesh_key_id(), key.hex())
+        except credentials.SecretStoreError as e:
+            QMessageBox.critical(self, "שגיאה", f"לא ניתן לשמור את המפתח באופן מאובטח: {e}")
+            return False
+        self._refresh_mesh_key()
+        return True
+
+    def _mesh_gen_key(self):
+        if credentials.get(credentials.mesh_key_id()) and QMessageBox.question(
+                self, "מפתח LoRa", "להחליף את המפתח הקיים? ה-Pi ידחה את החבילות עד שתעדכן גם אותו.") != QMessageBox.Yes:
+            return
+        key = mesh_proto.new_key()
+        if not self._mesh_store_key(key):
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("מפתח LoRa חדש")
+        lay = QVBoxLayout(dlg)
+        lbl = QLabel("העתק את המפתח ל-Pi (פעם אחת), ואז סגור את החלון. הוא לא יוצג שוב.\n"
+                     "ב-Pi:  sudo x500-mesh --set-key   ← הדבק ולחץ Ctrl+D\n"
+                     f"טביעה לאימות (גם ב-Pi):  {mesh_proto.key_fingerprint(key)}")
+        lbl.setWordWrap(True)
+        txt = QLineEdit(key.hex())
+        txt.setReadOnly(True)
+        txt.setLayoutDirection(Qt.LeftToRight)
+        copy_btn = QPushButton("העתק")
+        copy_btn.clicked.connect(lambda: QGuiApplication.clipboard().setText(key.hex()))
+        ok = QPushButton("סגור")
+        ok.clicked.connect(dlg.accept)
+        lay.addWidget(lbl)
+        lay.addWidget(txt)
+        lay.addWidget(copy_btn)
+        lay.addWidget(ok)
+        dlg.exec()
+
+    def _mesh_enter_key(self):
+        text, ok = QInputDialog.getText(self, "מפתח LoRa", "הדבק את המפתח (64 תווים הקסדצימליים):", QLineEdit.Password)
+        if not ok or not text.strip():
+            return
+        try:
+            key = mesh_proto.parse_key(text)
+        except mesh_proto.ProtoError as e:
+            QMessageBox.critical(self, "שגיאה", f"המפתח אינו תקין: {e}")
+            return
+        self._mesh_store_key(key)
 
     def _tab_video(self):
         v = self.s.video
@@ -462,6 +565,22 @@ class SettingsDialog(QDialog):
         p.expected_fc_byid = self.fc_exact.text().strip()
         p.camera_probe = self.cam_probe.isChecked()
         p.tools = tools
+        ms = s.mesh
+        port_txt = self.mesh_port.currentText().strip()
+        idx = self.mesh_port.findText(port_txt)
+        ms.port = (self.mesh_port.itemData(idx) if idx >= 0 else None) or port_txt.split()[0] if port_txt else ""
+        for label, field_ in (("node של ה-Pi", self.mesh_dest), ("קבל רק מ-node", self.mesh_peer)):
+            try:
+                mt.parse_node_id(field_.text())
+            except ValueError as e:
+                QMessageBox.critical(self, "שגיאה", f"LoRa · {label}: {e}")
+                return
+        ms.enabled = self.mesh_on.isChecked()
+        ms.channel = self.mesh_channel.value()
+        ms.dest_node = self.mesh_dest.text().strip()
+        ms.peer_node = self.mesh_peer.text().strip()
+        ms.stale_after_s = self.mesh_stale.value()
+        ms.commands_enabled = self.mesh_cmds.isChecked()
         s.simulation = self.sim.isChecked()
         s.sim_scenario = self.scenario.currentData()
         s.reports_dir = self.reports.text().strip()

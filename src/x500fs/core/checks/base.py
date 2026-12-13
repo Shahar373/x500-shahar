@@ -56,11 +56,14 @@ class DroneConfig:
     zte_gateway: str = ""              # configured values, verified against what the Pi observes
     ground_ip: str = ""
     lte_interface: str = "eth1"
+    mesh_enabled: bool = False          # LoRa (Meshtastic) backup link configured in the app
+    mesh_stale_after_s: float = 35.0
 
 
 # Checks that measure the desktop app's own link/view. On the Pi they cannot be
 # observed, so x500-preflight reports them as not applicable (and says so).
-DESKTOP_ONLY = {"pi.reachable", "link.path", "link.rtt", "link.interruptions", "video.stream"}
+DESKTOP_ONLY = {"pi.reachable", "link.path", "link.rtt", "link.interruptions", "video.stream",
+                "link.lora_radio", "link.lora_peer"}
 
 
 @dataclass

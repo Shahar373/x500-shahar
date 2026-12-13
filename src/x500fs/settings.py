@@ -153,6 +153,20 @@ class PiSettings:
 
 
 @dataclass
+class MeshSettings:
+    """LoRa backup link through a Meshtastic T-Echo on a USB port of this laptop (docs/mesh.md)."""
+    enabled: bool = False
+    port: str = ""                  # e.g. COM5
+    channel: int = 0                # Meshtastic channel index (private channel, own PSK)
+    dest_node: str = ""             # the Pi's T-Echo node id (!a1b2c3d4); empty = broadcast on the channel
+    peer_node: str = ""             # accept packets only from this node id (optional; packets are signed)
+    stale_after_s: float = 35.0     # telemetry older than this is shown as stale
+    commands_enabled: bool = False  # show the command buttons (the Pi must also have MESH_COMMANDS=1)
+    max_telem_age_for_command_s: float = 45.0
+    last_counter: int = 0           # anti-replay counter (the Pi keeps the highest one it accepted)
+
+
+@dataclass
 class Settings:
     schema_version: int = 2
     drone_name: str = "X500"
@@ -165,6 +179,7 @@ class Settings:
     mavlink: MavlinkSettings = field(default_factory=MavlinkSettings)
     video: VideoSettings = field(default_factory=VideoSettings)
     pi: PiSettings = field(default_factory=PiSettings)
+    mesh: MeshSettings = field(default_factory=MeshSettings)
     last_boot_id: str = ""
     first_run_done: bool = False
 

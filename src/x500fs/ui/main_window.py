@@ -18,6 +18,7 @@ from ..settings import SettingsStore
 from .bridge import UiBridge
 from .checks_view import ChecksView
 from .dialogs import HostKeyDialog, SettingsDialog
+from .mesh_panel import MeshPanel, confirm_command
 from .panels import ManualPanel, MessagesPanel, TelemetryPanel, scrollable, severity_name
 from .style import OVERALL_COLORS, OVERALL_HE
 from .video_view import VideoPanel
@@ -141,8 +142,12 @@ class MainWindow(QMainWindow):
         self.manual = ManualPanel()
         self.manual.changed.connect(self._manual_changed)
         self.messages = MessagesPanel()
+        self.mesh = MeshPanel()
+        self.mesh.status_requested.connect(self._mesh_status)
+        self.mesh.command_requested.connect(self._mesh_command)
         self.tabs.addTab(self.video, "מצלמה")
         self.tabs.addTab(self.telemetry, "טלמטריה")
+        self.tabs.addTab(scrollable(self.mesh), "LoRa")
         self.tabs.addTab(scrollable(self.manual), "רשימה ידנית")
         self.tabs.addTab(self.messages, "הודעות")
         split.addWidget(self.tabs)
@@ -150,8 +155,8 @@ class MainWindow(QMainWindow):
         split.setStretchFactor(1, 2)
         split.setSizes([900, 480])
         root.addWidget(split, 1)
-        disc = QLabel("האפליקציה מבצעת בדיקות וניטור בלבד ואינה שולטת ברחפן. תוצאה 'עברו' אינה מבטיחה טיסה בטוחה. "
-                      "Mission Planner אחראי על השליטה בטיסה.")
+        disc = QLabel("האפליקציה מבצעת בדיקות וניטור, ושולטת ברחפן רק בפקודות LoRa מפורשות שאישרת (אם הופעלו). "
+                      "תוצאה 'עברו' אינה מבטיחה טיסה בטוחה. Mission Planner אחראי על השליטה בטיסה.")
         disc.setObjectName("disclaimer")
         root.addWidget(disc)
         self.setCentralWidget(central)
@@ -315,6 +320,27 @@ class MainWindow(QMainWindow):
         self.manual.sync(self.ctl.manual.to_list())
         self.refresh()
 
+    # ------------------------------------------------------------------ LoRa
+    def _mesh_status(self) -> None:
+        err = self.ctl.mesh_request_status()
+        self.statusBar().showMessage(err or "בקשת סטטוס נשלחה דרך LoRa", 8000)
+
+    def _mesh_command(self, cmd: int, alt_m: float) -> None:
+        why = self.ctl.mesh_command_ready()
+        if why:
+            QMessageBox.warning(self, "LoRa", f"לא ניתן לשלוח פקודה: {why}")
+            return
+        o = self.ctl.store.get("mesh.telem")
+        age = None if o is None else time.monotonic() - o.t_mono
+        if not confirm_command(self, cmd, alt_m, o.value if o else None, age):
+            return
+        err = self.ctl.mesh_command(cmd, alt_m or None)
+        if err:
+            QMessageBox.warning(self, "LoRa", f"הפקודה לא נשלחה: {err}")
+        else:
+            self.statusBar().showMessage("הפקודה נשלחה דרך LoRa - התוצאה תופיע בלשונית LoRa", 10000)
+        self.refresh()
+
     # ------------------------------------------------------------------ callbacks
     def _on_connection_changed(self) -> None:
         if not self.ctl.connected:
@@ -397,6 +423,9 @@ class MainWindow(QMainWindow):
         video = ctl.video_worker().status() if ctl.video_worker() else None
         self.telemetry.update_snapshot(snap, ctl.session.rtt.summary(), video)
         self.video.update_pipeline(snap, video, ctl.simulation)
+        self.mesh.stale_s = ctl.settings.mesh.stale_after_s
+        self.mesh.update_snapshot(snap, ctl.mesh_active())
+        self.mesh.set_commands_state(ctl.mesh_active(), ctl.mesh_command_ready())
         if self._events_session is not ctl.session:
             self._events_session = ctl.session
             self._seen_events = 0

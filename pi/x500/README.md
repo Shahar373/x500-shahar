@@ -37,8 +37,10 @@
 | `x500-fc-detect` | by-id, מועמדים, הרשאות, mavlink-router | השוואה לתבנית/שם שהוגדרו; מזהיר על סמן בתצורת ה-router; לא פותח את הפורט |
 | `x500-diag` | אותם מקורות | **stdout בלבד** (JSON), לא כותב קבצים ב-Pi. האפליקציה מציעה ייצוא מוסתר (כפתור "ייצוא אבחון") |
 | `x500-video`, ‏`x500-video-run`, ‏`x500-video@.service` | **ללא שינוי** | — |
+| `x500-mesh` + `x500-mesh.service` (**חדש**) | — | קישור LoRa גיבוי (Meshtastic T-Echo): טלמטריה חתומה, ופקודות רק עם `MESH_COMMANDS=1`. השירות מותקן אבל **לא מופעל** - ראו [docs/mesh.md](../../docs/mesh.md) |
 
-לא נוגעים בהם בכלל: תצורת mavlink-router, תצורת ה-watchdog וה-journald, קבצי ה-service.
+לא נוגעים בהם בכלל: תצורת mavlink-router, תצורת ה-watchdog וה-journald, קבצי ה-service הקיימים
+(היחידה היחידה שנוספת היא `x500-mesh.service` החדשה, והיא לא מופעלת).
 
 ## פריסה
 

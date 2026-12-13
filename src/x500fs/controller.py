@@ -28,7 +28,10 @@ from .core.session import SessionLog
 from .core.status import aggregate
 from .settings import Settings, SettingsStore
 from .sim.simulator import SimDrone
+from .core.mesh import proto as mesh_proto
+from .transport import meshtastic as mt
 from .transport.mav_ingest import MavIngest
+from .transport.mesh_ground import MeshGround, SimMeshRadio
 from .transport.mavlink_client import MavConfig, MavlinkClient
 from .transport.pi_link import PiPoller, SshManager
 from .transport.ssh import HostKeyUnknown, KnownHosts, LocalForwarder, SshAuth, SshError
@@ -72,6 +75,7 @@ class Controller:
         self._ssh: SshManager | None = None
         self._poller: PiPoller | None = None
         self._mav: MavlinkClient | None = None
+        self._mesh: MeshGround | None = None
         self._video = None
         self._forwarder: LocalForwarder | None = None
         self._pending_hostkey: HostKeyUnknown | None = None
@@ -138,6 +142,7 @@ class Controller:
             zte_gateway_configured=bool(s.pi.zte_gateway),
             ground_ip_configured=bool(s.pi.ground_ip),
             zte_gateway=s.pi.zte_gateway, ground_ip=s.pi.ground_ip, lte_interface=s.pi.lte_interface,
+            mesh_enabled=s.mesh.enabled, mesh_stale_after_s=s.mesh.stale_after_s,
         )
 
     # ------------------------------------------------------------------ connect
@@ -156,6 +161,7 @@ class Controller:
             self._sim = SimDrone(self.store, self.session, s.sim_scenario, s.connection.link_path,
                                  on_text=self._on_text)
             self._sim.start()
+            self._start_mesh()
         else:
             self.connecting_mode = "live"
             if not s.is_configured():
@@ -170,6 +176,7 @@ class Controller:
                 self.listener.on_connection_changed()
                 return
             self._start_live()
+            self._start_mesh()
         self.listener.on_connection_changed()
 
     def auth_problem(self) -> str | None:
@@ -223,6 +230,87 @@ class Controller:
         # so the checks have parameters without waiting for "run preflight".
         self._mav.refresh(self._param_names())
         self._mav.start()
+
+    # ------------------------------------------------------------------ LoRa (Meshtastic) backup link
+    def mesh_key(self) -> bytes | None:
+        raw = credentials.get(credentials.mesh_key_id())
+        if not raw:
+            return None
+        try:
+            return mesh_proto.parse_key(raw)
+        except mesh_proto.ProtoError as e:
+            self.listener.on_notice("warning", f"מפתח ה-LoRa השמור אינו תקין: {e}")
+            return None
+
+    def _start_mesh(self) -> None:
+        m = self.settings.mesh
+        if not m.enabled:
+            return
+        try:
+            dest = mt.parse_node_id(m.dest_node) or mt.BROADCAST
+            peer = mt.parse_node_id(m.peer_node)
+        except ValueError as e:
+            self.listener.on_notice("error", f"LoRa: {e}")
+            return
+
+        def save_counter(n: int) -> None:
+            self.settings.mesh.last_counter = n
+            try:
+                self.save_settings()
+            except OSError:
+                log.warning("could not save the LoRa counter")
+        common = dict(counter=mesh_proto.Counter(last=m.last_counter), on_counter=save_counter,
+                      on_text=self._on_text, max_telem_age_for_command_s=m.max_telem_age_for_command_s,
+                      channel=m.channel, dest=dest, peer=peer)
+        if self.simulation:
+            key = mesh_proto.new_key()
+            store = self.store
+
+            def factory(**cb):
+                return SimMeshRadio(store, key, **cb)
+            self._mesh = MeshGround(self.store, self.session, key=key, radio_factory=factory,
+                                    source="SIM LoRa", **common)
+        else:
+            key = self.mesh_key()
+            if key is None:
+                self.listener.on_notice("warning", "LoRa: לא נשמר מפתח משותף (הגדרות → LoRa). "
+                                                   "חבילות מה-Pi לא יאומתו ולא יוצגו.")
+            port = m.port
+
+            def factory(**cb):
+                return mt.MeshRadio(lambda: mt.open_serial(port), **cb)
+            self._mesh = MeshGround(self.store, self.session, key=key, radio_factory=factory, **common)
+        self._mesh.start()
+
+    def mesh_active(self) -> bool:
+        return self._mesh is not None
+
+    def mesh_request_status(self) -> str | None:
+        if self._mesh is None:
+            return "קישור ה-LoRa לא פעיל (הגדרות → LoRa, ואז התחבר)"
+        try:
+            self._mesh.request_status()
+        except (RuntimeError, ConnectionError) as e:
+            return str(e)
+        return None
+
+    def mesh_command_ready(self) -> str | None:
+        if self._mesh is None:
+            return "קישור ה-LoRa לא פעיל"
+        if not self.settings.mesh.commands_enabled:
+            return "פקודות LoRa מושבתות בהגדרות האפליקציה"
+        return self._mesh.command_ready()
+
+    def mesh_command(self, cmd: int, alt_m: float | None = None) -> str | None:
+        """Explicit, confirmed user action: send one signed command to x500-mesh on the Pi."""
+        why = self.mesh_command_ready()
+        if why:
+            return why
+        try:
+            self._mesh.send_command(cmd, alt_m)
+        except (RuntimeError, ValueError, ConnectionError) as e:
+            return str(e)
+        return None
 
     def _param_names(self) -> list[str]:
         extra = []
@@ -286,8 +374,8 @@ class Controller:
             return
         self.connected = False
         self.stop_video()
-        workers = [w for w in (self._sim, self._mav, self._poller, self._ssh) if w is not None]
-        self._sim = self._mav = self._poller = self._ssh = None
+        workers = [w for w in (self._mesh, self._sim, self._mav, self._poller, self._ssh) if w is not None]
+        self._sim = self._mav = self._poller = self._ssh = self._mesh = None
         if self._forwarder:
             self._forwarder.stop()
             self._forwarder = None
@@ -670,6 +758,8 @@ class Controller:
             "video_transport": "srt (caller)" if s.video.backend == "srt" else f"rtsp ({s.video.transport})",
             "video_profile": self._video_profile_text(),
             "video_manage_pi_service": s.video.manage_pi_service,
+            "lora_enabled": s.mesh.enabled,
+            "lora_commands_enabled": s.mesh.commands_enabled,
         }
 
     def _video_profile_text(self) -> str:

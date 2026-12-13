@@ -20,7 +20,8 @@ sys.path.insert(0, str(SRC))
 
 LIB_FILES = ["x500fs/__init__.py", "x500fs/pi_side/__init__.py", "x500fs/pi_side/x500fs_collector.py",
              "x500fs/pi_side/x500fs_diag.py", "x500fs/transport/__init__.py", "x500fs/transport/mav_ingest.py",
-             "x500fs/transport/mavlink_client.py", "x500fs/transport/streams.py"]
+             "x500fs/transport/mavlink_client.py", "x500fs/transport/streams.py",
+             "x500fs/transport/meshtastic.py"]
 
 
 def members() -> list[tuple[str, Path, int]]:

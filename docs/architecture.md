@@ -8,6 +8,7 @@ src/x500fs/
     profile.py          פרופילי JSON (bench/flight), ולידציה, ספים "fc:PARAM", כללי expected_params
     checks/             53 בדיקות: pi / link / fc / battery / video, + מנוע ההערכה (base.py)
     mav/                קבועי MAVLink ופענוח טהור (sentinels → None)
+    mesh/               קישור LoRa: פרוטוקול חתום (HMAC, מונה, טלמטריה 69 בתים) ובניית טלמטריה מהמאגר
     manual.py           רשימה ידנית (מתאפסת בכל סשן)
     report.py, redact.py  דוח JSON/HTML, הסרת סודות והסתרת פרטים פרטיים (IP, ‏MAC, מספר סידורי, SSID)
     session.py          יומן סשן: ניתוקים, אירועים, RTT
@@ -19,11 +20,14 @@ src/x500fs/
     mavlink_client.py   לקוח MAVLink לקריאה בלבד, עם רשימה סגורה של הודעות מותרות + מכונת מצבים לאבחון Pre-arm
     pi_video.py         start/stop של x500-video@<profile> בלבד (sudo -n, רשימה סגורה), קריאת מצב בלי sudo
     mav_ingest.py       משותף ללקוח ולסימולציה: סינון sysid/compid, PARAM_VALUE, STATUSTEXT, COMMAND_ACK
+    meshtastic.py       API טורי מינימלי של Meshtastic (protobuf ידני, stdlib) + MeshRadio worker
+    mesh_ground.py      צד הלפטופ של LoRa: אימות, טלמטריה, פקודות חתומות; SimMeshRadio לסימולציה
   pi_side/              ← רץ על ה-Pi (stdlib בלבד)
     x500fs_collector.py תצפיות גולמיות כ-JSON בגרסה ‏x500fs.collector/1
     x500fs_diag.py      אבחון מפורש, קריאה בלבד, ל-stdout (במקום x500-diag שכותב קבצים)
     x500fs_camera.py    מצב ושינוי זמני של נתיב ה-MediaMTX (חלופת RTSP, רק מ-localhost)
-  pi_tools/             ← רץ על ה-Pi עם ה-venv: x500-preflight / x500-status על אותו collector ואותן בדיקות
+  pi_tools/             ← רץ על ה-Pi עם ה-venv: x500-preflight / x500-status על אותו collector ואותן בדיקות;
+                          mesh.py = השירות x500-mesh (טלמטריה ופקודות LoRa, רשימת MAVLink סגורה)
   sim/                  סימולציה (SimDrone) ו-autopilot מדומה על TCP (mock_mavlink: 401, רחפן שני, STATUSTEXT מפוצל)
   video/
     worker.py           FfmpegWorker (תהליך FFmpeg: SRT caller / RTSP / קובץ), ‏FPS, ניסיונות מוגבלים; SimVideoWorker
