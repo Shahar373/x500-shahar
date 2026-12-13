@@ -8,7 +8,7 @@ src/x500fs/
     profile.py          פרופילי JSON (bench/flight), ולידציה, ספים "fc:PARAM", כללי expected_params
     checks/             53 בדיקות: pi / link / fc / battery / video, + מנוע ההערכה (base.py)
     mav/                קבועי MAVLink ופענוח טהור (sentinels → None)
-    mesh/               קישור LoRa: פרוטוקול חתום (HMAC, מונה, טלמטריה 69 בתים) ובניית טלמטריה מהמאגר
+    mesh/               קישור LoRa: פרוטוקול חתום (HMAC, מונה, טלמטריה 71 בתים) ובניית טלמטריה מהמאגר
     manual.py           רשימה ידנית (מתאפסת בכל סשן)
     report.py, redact.py  דוח JSON/HTML, הסרת סודות והסתרת פרטים פרטיים (IP, ‏MAC, מספר סידורי, SSID)
     session.py          יומן סשן: ניתוקים, אירועים, RTT
