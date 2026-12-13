@@ -1,8 +1,10 @@
-"""X500 Flight Station - read-only preflight checks and live video.
+"""X500 Flight Station - preflight checks, monitoring and live video.
 
-This package never sends arm/disarm/mode/motor commands, never writes
-parameters and never transmits MAVLink HEARTBEAT messages. See
-docs/mavlink-safety.md for the rationale.
+The app's MAVLink client never sends arm/disarm/mode/motor commands, never
+writes parameters and never transmits HEARTBEAT (docs/mavlink-safety.md). The
+only exception is the optional LoRa backup link: explicitly enabled, confirmed,
+signed commands executed by ``x500-mesh`` on the Pi from a closed list
+(docs/mesh.md).
 """
 
 __version__ = "0.1.0"

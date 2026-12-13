@@ -415,3 +415,89 @@ def link_gcs_peer(ctx, cfg):
         raise Unavailable(R(Status.UNKNOWN, "אין חיבור MAVLink.", source=src, limitations=lim))
     return R(Status.WARN, "לא נראה HEARTBEAT של תחנת קרקע. ודא ש-Mission Planner מחובר - הוא האחראי על השליטה בטיסה.",
              observed="לא נראה", expected="HEARTBEAT מתחנת קרקע ≤ 5s", source=src, limitations=lim)
+
+
+# --------------------------------------------------------------------------- LoRa backup link
+def _lora_na(ctx):
+    if not ctx.drone.mesh_enabled:
+        return R(Status.NOT_APPLICABLE, "קישור LoRa (Meshtastic) לא מופעל בהגדרות.", source=ctx.src("הגדרות"))
+    return None
+
+
+@check("link.lora_radio", "link", "מכשיר LoRa במחשב (T-Echo)")
+def link_lora_radio(ctx, cfg):
+    na = _lora_na(ctx)
+    if na:
+        return na
+    src = ctx.src("Meshtastic serial API (USB)")
+    o = ctx.snap.get("mesh.radio")
+    if o is None or not isinstance(o.value, dict):
+        raise Unavailable(R(Status.UNKNOWN, "אין עדיין מצב ממכשיר ה-LoRa.", source=src))
+    st = o.value
+    state = st.get("state")
+    observed = f"{ltr(state)} · {ltr(st.get('port') or '?')} · node {ltr(st.get('my_node_str') or '?')}"
+    if st.get("firmware"):
+        observed += f" · fw {ltr(st['firmware'])}"
+    age = o.age(ctx.snap.now_mono)
+    if state == "ready":
+        return R(Status.PASS, "מכשיר ה-LoRa מחובר וענה לבקשת התצורה של Meshtastic.", observed=observed,
+                 expected="ready", source=src, age_s=age)
+    if state in ("failed", "lost"):
+        return R(Status.FAIL, f"מכשיר ה-LoRa לא זמין: {st.get('error') or state}", observed=observed,
+                 expected="ready", source=src, age_s=age, evidence={"log": st.get("log")})
+    raise Unavailable(R(Status.UNKNOWN, "מכשיר ה-LoRa עדיין מתחבר.", observed=observed, source=src, age_s=age))
+
+
+@check("link.lora_peer", "link", "קישור LoRa ל-Pi (טלמטריה חתומה)")
+def link_lora_peer(ctx, cfg):
+    na = _lora_na(ctx)
+    if na:
+        return na
+    src = ctx.src("LoRa · x500-mesh ב-Pi (HMAC)")
+    lim = ("נמדד מחבילות שהתקבלו בפועל. LoRa איטי (כ-1 kbps) ומתאים לגיבוי: טלמטריה מצומצמת ופקודות בודדות, "
+           "לא MAVLink מלא.")
+    stats = (ctx.snap.get("mesh.stats") or None)
+    st = stats.value if stats and isinstance(stats.value, dict) else {}
+    o = ctx.snap.get("mesh.telem")
+    if o is None or not isinstance(o.value, dict):
+        expl = "לא התקבלה טלמטריה חתומה מה-Pi דרך LoRa."
+        if st.get("bad_tag"):
+            expl += f" התקבלו {st['bad_tag']} חבילות עם חתימה שגויה - המפתח במחשב וב-Pi שונה."
+        elif st.get("no_key"):
+            expl += " לא הוגדר מפתח במחשב, ולכן החבילות לא אומתו."
+        raise Unavailable(R(Status.UNKNOWN, expl, source=src, limitations=lim, evidence=st))
+    t = o.value
+    age = o.age(ctx.snap.now_mono)
+    radio = t.get("radio") or {}
+    parts = []
+    if radio.get("rssi") is not None:
+        parts.append(ltr(f"RSSI {radio['rssi']} dBm"))
+    if radio.get("snr") is not None:
+        parts.append(ltr(f"SNR {radio['snr']:g} dB"))
+    if radio.get("hops") is not None:
+        parts.append(f"קפיצות {ltr(radio['hops'])}")
+    parts.append(f"אבדו {ltr(st.get('lost', 0))} / התקבלו {ltr(st.get('telem', 0))}")
+    observed = " · ".join(parts)
+    stale_s = num(cfg.get("stale_s")) or ctx.drone.mesh_stale_after_s
+    warn_rssi, warn_snr = num(cfg.get("warn_rssi_dbm")), num(cfg.get("warn_snr_db"))
+    expected = f"טלמטריה < {stale_s:g}s" + (f" · RSSI > {warn_rssi:g}" if warn_rssi is not None else "") + \
+        (f" · SNR > {warn_snr:g}" if warn_snr is not None else "")
+    common = dict(observed=observed, expected=expected, source=src, age_s=age, limitations=lim,
+                  evidence={"stats": st, "radio": radio})
+    if age > stale_s:
+        return R(Status.WARN, "הטלמטריה האחרונה דרך LoRa ישנה - ייתכן שהקישור נקטע.", **common)
+    problems = []
+    if st.get("bad_tag"):
+        problems.append(f"{st['bad_tag']} חבילות עם חתימה שגויה (מפתח אחר או ניסיון התחזות)")
+    if st.get("old_session"):
+        problems.append(f"{st['old_session']} חבילות חתומות מסשן קודם של x500-mesh נדחו (שידור חוזר, "
+                        "או שעון ה-Pi חזר אחורה - התנתק והתחבר מחדש)")
+    if not t.get("vehicle_link"):
+        problems.append("ה-Pi מדווח שאין לו HEARTBEAT טרי מבקר הטיסה")
+    if warn_rssi is not None and radio.get("rssi") is not None and radio["rssi"] < warn_rssi:
+        problems.append("עוצמת אות נמוכה")
+    if warn_snr is not None and radio.get("snr") is not None and radio["snr"] < warn_snr:
+        problems.append("SNR נמוך")
+    if problems:
+        return R(Status.WARN, "קישור LoRa פעיל, אבל: " + "; ".join(problems) + ".", **common)
+    return R(Status.PASS, "התקבלה טלמטריה חתומה ועדכנית מה-Pi דרך LoRa.", **common)

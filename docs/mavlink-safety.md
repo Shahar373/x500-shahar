@@ -17,6 +17,22 @@
   ב-Copter הם לא נשמרים ל-EEPROM, אבל הם משנים את מה ש-Mission Planner מקבל.
 - `PARAM_REQUEST_LIST` - מציף את הקישור בכל הפרמטרים.
 
+## חריג: פקודות דרך LoRa (‏`x500-mesh` ב-Pi)
+
+כל מה שלמעלה נכון לחיבור ה-MAVLink של האפליקציה, והוא לא השתנה. קישור הגיבוי ב-LoRa ([mesh.md](mesh.md)) הוא נתיב נפרד:
+האפליקציה שולחת **חבילה חתומה** (HMAC, מונה נגד שידור חוזר, הפניה לטלמטריה טרייה) ל-T-Echo, ושירות `x500-mesh` ב-Pi
+מחליט אם לבצע. השירות מתחבר ל-mavlink-router כ-246/27, **לא שולח HEARTBEAT**, ויכול לשלוח רק:
+
+| הודעה | מגבלה (נאכפת ב-`x500fs.pi_tools.mesh.guard`) |
+|---|---|
+| `COMMAND_LONG` ‏`MAV_CMD_REQUEST_MESSAGE` | בקשות טלמטריה כל 2 שניות |
+| `COMMAND_LONG` ‏`MAV_CMD_DO_SET_MODE` | רק GUIDED / LOITER / RTL / LAND / BRAKE |
+| `COMMAND_LONG` ‏`MAV_CMD_COMPONENT_ARM_DISARM` | ‏param2 חייב להיות 0 (בלי force). ניטרול רק כשהבקר מדווח ON_GROUND |
+| `COMMAND_LONG` ‏`MAV_CMD_NAV_TAKEOFF` | גובה בטווח `MESH_MIN_ALT..MESH_MAX_ALT` |
+| `SET_POSITION_TARGET_GLOBAL_INT` | מיקום בלבד, frame יחסי לבית, גובה בטווח |
+
+פקודות מבוצעות רק עם `MESH_COMMANDS=1` ב-Pi **וגם** הפעלה בהגדרות האפליקציה, ואחרי אישור בחלון. נבדק ב-`tests/test_mesh.py`.
+
 ## אבחון Pre-arm (תיקון 2 מהסקירה)
 
 הסקריפט הישן סימן "PREARM_CLEAR" לכל ACK, ואם לא הגיעה הודעת PreArm תוך 6 שניות. עכשיו:

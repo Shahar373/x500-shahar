@@ -28,7 +28,10 @@ from .core.session import SessionLog
 from .core.status import aggregate
 from .settings import Settings, SettingsStore
 from .sim.simulator import SimDrone
+from .core.mesh import proto as mesh_proto
+from .transport import meshtastic as mt
 from .transport.mav_ingest import MavIngest
+from .transport.mesh_ground import MeshGround, SimMeshRadio
 from .transport.mavlink_client import MavConfig, MavlinkClient
 from .transport.pi_link import PiPoller, SshManager
 from .transport.ssh import HostKeyUnknown, KnownHosts, LocalForwarder, SshAuth, SshError
@@ -70,10 +73,13 @@ class Controller:
         self.statustext: deque[dict] = deque(maxlen=300)
         self.connected = False
         self.connecting_mode: str | None = None  # "live" | "simulation"
+        self.lora_only = False                    # connected over the LoRa backup link only (no SSH/MAVLink)
         self._sim: SimDrone | None = None
+        self._sim_air: SimDrone | None = None     # LoRa-only simulation: the vehicle behind the simulated Pi
         self._ssh: SshManager | None = None
         self._poller: PiPoller | None = None
         self._mav: MavlinkClient | None = None
+        self._mesh: MeshGround | None = None
         self._video = None
         self._forwarder: LocalForwarder | None = None
         self._pending_hostkey: HostKeyUnknown | None = None
@@ -114,6 +120,8 @@ class Controller:
 
     def apply_settings(self, new: Settings) -> None:
         """Replace settings (from the settings dialog). Requires reconnect to take effect."""
+        # The dialog edited a copy taken earlier; the LoRa counter may have advanced meanwhile.
+        new.mesh.last_counter = max(new.mesh.last_counter, self.settings.mesh.last_counter)
         self.settings = new
         self.save_settings()
         self.load_profile()
@@ -143,13 +151,98 @@ class Controller:
             zte_gateway_configured=bool(s.pi.zte_gateway),
             ground_ip_configured=bool(s.pi.ground_ip),
             zte_gateway=s.pi.zte_gateway, ground_ip=s.pi.ground_ip, lte_interface=s.pi.lte_interface,
+            mesh_enabled=s.mesh.enabled, mesh_stale_after_s=s.mesh.stale_after_s,
+            evaluator="lora_only" if self.lora_only else "desktop",
         )
 
     # ------------------------------------------------------------------ connect
+    def lora_only_problem(self) -> str | None:
+        """Why a LoRa-only connection cannot start, or None."""
+        m = self.settings.mesh
+        if not m.enabled:
+            return "קישור LoRa לא מופעל. הגדרות → LoRa: סמן 'הפעל', בחר פורט ושמור מפתח."
+        if self.settings.simulation:
+            return None
+        if not m.port:
+            return "לא נבחר פורט למכשיר ה-LoRa. הגדרות → LoRa: בחר את פורט ה-T-Echo."
+        if self.mesh_key() is None:
+            return ("לא נשמר מפתח משותף ל-LoRa. בלי מפתח החבילות מה-Pi לא מאומתות, ובחיבור LoRa בלבד אין שום נתון אחר. "
+                    "הגדרות → LoRa: צור או הזן מפתח.")
+        return None
+
+    def connect_lora_only(self) -> None:
+        """Connect over the LoRa backup link alone: no SSH, no MAVLink. Works without Pi address settings."""
+        if self.connected:
+            return
+        problem = self.lora_only_problem()
+        if problem:
+            self.listener.on_notice("error", problem)
+            self.listener.on_connection_changed()
+            return
+        s = self.settings
+        self.session = SessionLog()
+        self.store = ObservationStore(simulated=s.simulation)
+        self.statustext.clear()
+        self.video_perf = []
+        self._perf_last_t = None
+        self.connected = True
+        self.lora_only = True
+        self.connecting_mode = "simulation" if s.simulation else "live"
+        mesh_store = self.store
+        if s.simulation:
+            # The simulated vehicle feeds only the simulated Pi: this computer sees nothing but LoRa.
+            mesh_store = ObservationStore(simulated=True)
+            self._sim_air = SimDrone(mesh_store, SessionLog(), s.sim_scenario, s.connection.link_path,
+                                     on_text=lambda item: None)
+            self._sim_air.start()
+        self.session.event("info", "app", "חיבור LoRa בלבד: אין SSH ואין MAVLink. טלמטריה מצומצמת ופקודות דרך x500-mesh.")
+        self._start_mesh(sim_source=mesh_store)
+        if self._mesh is None:
+            self.connected = self.lora_only = False
+            if self._sim_air:
+                self._sim_air.stop()
+                self._sim_air = None
+        self.listener.on_connection_changed()
+
+    def upgrade_available(self) -> bool:
+        """LoRa-only, and the Pi reports the cellular link up: offer to switch to the full connection."""
+        if not (self.connected and self.lora_only):
+            return False
+        if not self.settings.simulation and (not self.settings.is_configured() or self.auth_problem()):
+            return False
+        o = self.store.get("mesh.telem")
+        if o is None or not isinstance(o.value, dict):
+            return False
+        if o.age(time.monotonic()) > self.settings.mesh.stale_after_s:
+            return False
+        return o.value.get("lte") == 2 and bool(o.value.get("tailscale_up"))
+
+    def upgrade_to_full(self) -> None:
+        """Explicit user action: start SSH + MAVLink alongside the running LoRa link (same session)."""
+        if not (self.connected and self.lora_only):
+            return
+        s = self.settings
+        if not s.simulation:
+            problem = ("יש להגדיר כתובת ושם משתמש של ה-Pi בהגדרות לפני חיבור מלא."
+                       if not s.is_configured() else self.auth_problem())
+            if problem:
+                self.listener.on_notice("error", problem)
+                return
+        self.lora_only = False
+        self.session.event("info", "app", "מעבר מחיבור LoRa בלבד לחיבור מלא (SSH + MAVLink). קישור ה-LoRa ממשיך לפעול.")
+        if s.simulation:
+            self._sim = SimDrone(self.store, self.session, s.sim_scenario, s.connection.link_path,
+                                 on_text=self._on_text)
+            self._sim.start()
+        else:
+            self._start_live()
+        self.listener.on_connection_changed()
+
     def connect(self) -> None:
         if self.connected:
             return
         s = self.settings
+        self.lora_only = False
         self.session = SessionLog()
         self.store = ObservationStore(simulated=s.simulation)
         self.statustext.clear()
@@ -161,6 +254,7 @@ class Controller:
             self._sim = SimDrone(self.store, self.session, s.sim_scenario, s.connection.link_path,
                                  on_text=self._on_text)
             self._sim.start()
+            self._start_mesh()
         else:
             self.connecting_mode = "live"
             if not s.is_configured():
@@ -175,6 +269,7 @@ class Controller:
                 self.listener.on_connection_changed()
                 return
             self._start_live()
+            self._start_mesh()
         self.listener.on_connection_changed()
 
     def auth_problem(self) -> str | None:
@@ -228,6 +323,87 @@ class Controller:
         # so the checks have parameters without waiting for "run preflight".
         self._mav.refresh(self._param_names())
         self._mav.start()
+
+    # ------------------------------------------------------------------ LoRa (Meshtastic) backup link
+    def mesh_key(self) -> bytes | None:
+        raw = credentials.get(credentials.mesh_key_id())
+        if not raw:
+            return None
+        try:
+            return mesh_proto.parse_key(raw)
+        except mesh_proto.ProtoError as e:
+            self.listener.on_notice("warning", f"מפתח ה-LoRa השמור אינו תקין: {e}")
+            return None
+
+    def _start_mesh(self, sim_source: ObservationStore | None = None) -> None:
+        m = self.settings.mesh
+        if not m.enabled:
+            return
+        try:
+            dest = mt.parse_node_id(m.dest_node) or mt.BROADCAST
+            peer = mt.parse_node_id(m.peer_node)
+        except ValueError as e:
+            self.listener.on_notice("error", f"LoRa: {e}")
+            return
+
+        def save_counter(n: int) -> None:
+            self.settings.mesh.last_counter = n
+            try:
+                self.save_settings()
+            except OSError:
+                log.warning("could not save the LoRa counter")
+        common = dict(counter=mesh_proto.Counter(last=m.last_counter), on_counter=save_counter,
+                      on_text=self._on_text, max_telem_age_for_command_s=m.max_telem_age_for_command_s,
+                      channel=m.channel, dest=dest, peer=peer)
+        if self.simulation:
+            key = mesh_proto.new_key()
+            store = sim_source or self.store
+
+            def factory(**cb):
+                return SimMeshRadio(store, key, **cb)
+            self._mesh = MeshGround(self.store, self.session, key=key, radio_factory=factory,
+                                    source="SIM LoRa", **common)
+        else:
+            key = self.mesh_key()
+            if key is None:
+                self.listener.on_notice("warning", "LoRa: לא נשמר מפתח משותף (הגדרות → LoRa). "
+                                                   "חבילות מה-Pi לא יאומתו ולא יוצגו.")
+            port = m.port
+
+            def factory(**cb):
+                return mt.MeshRadio(lambda: mt.open_serial(port), **cb)
+            self._mesh = MeshGround(self.store, self.session, key=key, radio_factory=factory, **common)
+        self._mesh.start()
+
+    def mesh_active(self) -> bool:
+        return self._mesh is not None
+
+    def mesh_request_status(self) -> str | None:
+        if self._mesh is None:
+            return "קישור ה-LoRa לא פעיל (הגדרות → LoRa, ואז התחבר)"
+        try:
+            self._mesh.request_status()
+        except (RuntimeError, ConnectionError) as e:
+            return str(e)
+        return None
+
+    def mesh_command_ready(self) -> str | None:
+        if self._mesh is None:
+            return "קישור ה-LoRa לא פעיל"
+        if not self.settings.mesh.commands_enabled:
+            return "פקודות LoRa מושבתות בהגדרות האפליקציה"
+        return self._mesh.command_ready()
+
+    def mesh_command(self, cmd: int, alt_m: float | None = None) -> str | None:
+        """Explicit, confirmed user action: send one signed command to x500-mesh on the Pi."""
+        why = self.mesh_command_ready()
+        if why:
+            return why
+        try:
+            self._mesh.send_command(cmd, alt_m)
+        except (RuntimeError, ValueError, ConnectionError) as e:
+            return str(e)
+        return None
 
     def _param_names(self) -> list[str]:
         extra = []
@@ -303,8 +479,10 @@ class Controller:
         # disarmed check and the SSH session, both of which go away below.
         video_stop = self.stop_video()
         self.connected = False
-        workers = [w for w in (self._sim, self._mav, self._poller, self._ssh) if w is not None]
-        self._sim = self._mav = self._poller = self._ssh = None
+        workers = [w for w in (self._mesh, self._sim, self._sim_air, self._mav, self._poller, self._ssh)
+                   if w is not None]
+        self._sim = self._sim_air = self._mav = self._poller = self._ssh = self._mesh = None
+        self.lora_only = False
 
         def _stop_all():
             if video_stop is not None:
@@ -340,6 +518,8 @@ class Controller:
             self._mav.refresh(self._param_names())
             if self.settings.mavlink.prearm_diagnostic:
                 self._mav.request_prearm_diagnostic()
+        if self.lora_only and self._mesh is not None:
+            self.mesh_request_status()
 
     def preflight_progress(self) -> dict:
         """What has been refreshed since 'run preflight' was pressed."""
@@ -433,6 +613,8 @@ class Controller:
     def camera_gate(self) -> CameraGate:
         if not self.connected:
             return CameraGate(False, "יש להתחבר קודם")
+        if self.lora_only:
+            return CameraGate(False, "בחיבור LoRa בלבד אין וידאו (רוחב הפס של LoRa כ-1 kbps).")
         armed, why = self.vehicle_armed()
         if armed is None:
             return CameraGate(False, f"לא ניתן לאשר שהרחפן אינו חמוש ({why}). הפעלת מצלמה מותרת רק כשהוא לא חמוש.")
@@ -782,6 +964,9 @@ class Controller:
             "video_transport": "srt (caller)" if s.video.backend == "srt" else f"rtsp ({s.video.transport})",
             "video_profile": self._video_profile_text(),
             "video_manage_pi_service": s.video.manage_pi_service,
+            "lora_enabled": s.mesh.enabled,
+            "lora_commands_enabled": s.mesh.commands_enabled,
+            "lora_only": self.lora_only,
         }
 
     def _video_profile_text(self) -> str:

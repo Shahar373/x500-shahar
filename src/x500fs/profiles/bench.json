@@ -61,7 +61,10 @@
       "rationale": "x500-health: דיסק בשימוש ≥ 85% אזהרה, ≥ 95% קריטי. בנוסף, סף מקום פנוי במגה-בייט עבור הלוגים. מחיצת ה-boot של ה-Pi קטנה מטבעה (כ-512MB) ואינה מכילה לוגים, ולכן עליה חל רק אחוז השימוש (percent_only_paths). מקור: הסקריפט הקיים x500-health / x500-preflight ב-Pi (snapshot 14.10.2026). מדיניות - ניתן לשנות.",
       "warn_used_pct": 85,
       "fail_used_pct": 95,
-      "percent_only_paths": ["/boot/firmware", "/boot"]
+      "percent_only_paths": [
+        "/boot/firmware",
+        "/boot"
+      ]
     },
     "pi.power_now": {
       "enabled": true,
@@ -329,6 +332,48 @@
       "critical": false,
       "progress_max_age_s": 3,
       "rationale": "x500-video הקיים: progress שעודכן ב-3 שניות האחרונות. כאן זה רק ראיה לצד ה-Pi, לא לתמונה חיה במחשב."
+    },
+    "link.lora_radio": {
+      "enabled": true,
+      "critical": false
+    },
+    "link.lora_peer": {
+      "enabled": true,
+      "critical": false,
+      "stale_s": 35,
+      "warn_rssi_dbm": -115,
+      "warn_snr_db": -10,
+      "rationale": "מדיניות ברירת מחדל: טלמטריה נשלחת כל 10 שניות (MESH_INTERVAL), ולכן 35 שניות הן כשלוש חבילות שלא הגיעו. RSSI/SNR: מתחת לערכים האלה קישור LoRa ב-LongFast מתקרב לגבול הקליטה. הקישור לא קריטי כי הוא גיבוי לסלולר; ניתן לשנות."
+    },
+    "lora.vehicle": {
+      "enabled": true,
+      "critical": false,
+      "stale_s": 35,
+      "rationale": "מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי."
+    },
+    "lora.gps": {
+      "enabled": true,
+      "critical": false,
+      "stale_s": 35,
+      "rationale": "מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי."
+    },
+    "lora.ekf": {
+      "enabled": true,
+      "critical": false,
+      "stale_s": 35,
+      "rationale": "מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי."
+    },
+    "lora.battery": {
+      "enabled": true,
+      "critical": false,
+      "stale_s": 35,
+      "rationale": "מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי."
+    },
+    "lora.cellular": {
+      "enabled": true,
+      "critical": false,
+      "stale_s": 35,
+      "rationale": "מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי."
     }
   }
 }

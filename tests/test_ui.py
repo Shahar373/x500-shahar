@@ -193,3 +193,47 @@ def test_video_panel_is_compact_while_off(app, tmp_path):
     w.video.set_running(False)
     assert not w.video.details.isVisibleTo(w.video)
     w.close()
+
+
+def test_lora_only_banner_and_upgrade(app, tmp_path):
+    from x500fs.settings import SettingsStore
+    from x500fs.ui.main_window import MainWindow
+
+    store = SettingsStore(tmp_path / "cfg")
+    s = store.load()
+    s.simulation = True
+    s.mesh.enabled = True
+    s.reports_dir = str(tmp_path / "reports")
+    store.save(s)
+    w = MainWindow(store)
+    w.show()
+    assert w.act_lora.isEnabled() and not w.lora_banner.isVisible()
+    w._connect_lora_only()
+    try:
+        assert w.ctl.lora_only and w.lora_banner.isVisible()
+        assert w.tabs.currentWidget() is w.mesh_tab
+        assert not w.act_video.isEnabled() and not w.act_lora.isEnabled()
+        end = time.monotonic() + 10
+        while time.monotonic() < end and not w.btn_upgrade.isVisible():
+            pump(app, 0.2)
+            w.refresh()
+        assert w.btn_upgrade.isVisible()
+        assert "LoRa" in w.conn_val.text() and "LoRa" in w.auto_val.text()
+        w._upgrade_to_full()
+        assert not w.ctl.lora_only and not w.lora_banner.isVisible()
+    finally:
+        w.ctl.disconnect()
+        w.close()
+
+
+def test_checks_view_lora_rows_only_in_lora_only_mode(app):
+    from x500fs.core.status import CheckResult, Status
+    from x500fs.ui.checks_view import ChecksView
+
+    rows = [CheckResult("pi.cpu", "pi", "CPU", Status.NOT_APPLICABLE, False, "n/a"),
+            CheckResult("lora.gps", "lora", "GPS", Status.PASS, False, "ok")]
+    cv = ChecksView()
+    cv.update_results(rows, lora_only=True)
+    assert cv._items["pi.cpu"].isHidden() and not cv._items["lora.gps"].isHidden()
+    cv.update_results(rows)
+    assert "lora.gps" not in cv._items and not cv._items["pi.cpu"].isHidden()

@@ -56,6 +56,8 @@ QTabBar::tab:!selected:hover { background: #e3e9f0; }
 QLabel#simBanner { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #ffb300, stop:1 #ffd54f);
     color: #3e2700; font-size: 15px; font-weight: 700; padding: 8px; border-bottom: 2px solid #e65100; }
 QLabel#errorBanner { background: #fdecea; color: #8e1c1c; padding: 8px; border-bottom: 1px solid #f5c2c0; font-weight: 600; }
+QFrame#loraBanner { background: #fff4e5; border-bottom: 2px solid #b26a00; }
+QFrame#loraBanner QLabel { color: #5a3500; font-weight: 600; }
 QLabel#disclaimer { color: #5f6b7a; font-size: 11px; }
 """
 

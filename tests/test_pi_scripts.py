@@ -264,7 +264,9 @@ def test_deploy_apply_backs_up_and_installs(tmp_path):
     assert (root / "opt" / "x500" / "bin" / "x500-video-run").read_text() == (BIN / "x500-video-run").read_text()
     assert not (root / "etc" / "x500" / "video.conf").exists()          # the camera choice stays the user's file
     assert "Nothing was restarted" in r.stdout
-    assert not (root / "etc" / "systemd").exists()          # services/router/watchdog untouched
+    # Existing services/router/watchdog untouched: the only unit added is the new, not-enabled x500-mesh.
+    units = sorted(p.relative_to(root).as_posix() for p in (root / "etc" / "systemd").rglob("*") if p.is_file())
+    assert units == ["etc/systemd/system/x500-mesh.service"]
 
 
 def test_bundle_contains_lib_and_scripts(tmp_path):

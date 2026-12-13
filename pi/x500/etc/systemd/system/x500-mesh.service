@@ -1,0 +1,20 @@
+# LoRa backup link (Meshtastic T-Echo). Installed by deploy_x500.sh but NOT enabled:
+#   sudo x500-mesh --check && sudo systemctl enable --now x500-mesh
+[Unit]
+Description=X500 LoRa (Meshtastic) backup link
+After=network.target mavlink-router.service
+Wants=mavlink-router.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/x500-mesh
+Restart=on-failure
+RestartSec=5
+StateDirectory=x500-mesh
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -187,6 +187,9 @@ def render_html(doc: dict) -> str:
     prof = doc["profile"]
     conn = doc["connection"]
     sim_banner = ("<div class='simbanner'>סימולציה - הנתונים בדוח זה מדומים ואינם מהרחפן</div>" if sim else "")
+    if (doc.get("connection") or {}).get("lora_only"):
+        sim_banner += ("<div class='simbanner'>חיבור LoRa בלבד - טלמטריה מצומצמת דרך LoRa, בלי SSH ו-MAVLink. "
+                       "זו תמונת מצב לגיבוי ולא בדיקה לפני טיסה.</div>")
     return f"""<!doctype html>
 <html lang="he" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">

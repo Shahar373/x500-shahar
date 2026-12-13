@@ -38,8 +38,10 @@
 | `x500-diag` | אותם מקורות | **stdout בלבד** (JSON), לא כותב קבצים ב-Pi. האפליקציה מציעה ייצוא מוסתר (כפתור "ייצוא אבחון") |
 | `x500-video-run` | אותם פרופילים, פורט, אפשרויות SRT וקובץ progress | בוחר מצלמה לפי `CAMERA` ב-`/etc/x500/video.conf`: ‏`auto` (‏USB אם מחוברת, אחרת מצלמת ה-Pi), ‏`csi`, ‏`usb`. כותב את הבחירה ל-`/run/x500-video-<profile>.source`. פירוט: [docs/video.md](../../docs/video.md#מצלמת-usb-במקום-מצלמת-ה-pi) |
 | `x500-video`, ‏`x500-video@.service`, ‏`/etc/x500/video.conf` | **ללא שינוי** (‏`deploy_x500.sh` לא נוגע בהם) | — |
+| `x500-mesh` + `x500-mesh.service` (**חדש**) | — | קישור LoRa גיבוי (Meshtastic T-Echo): טלמטריה חתומה, ופקודות רק עם `MESH_COMMANDS=1`. השירות מותקן אבל **לא מופעל** - ראו [docs/mesh.md](../../docs/mesh.md) |
 
-לא נוגעים בהם בכלל: תצורת mavlink-router, תצורת ה-watchdog וה-journald, קבצי ה-service.
+לא נוגעים בהם בכלל: תצורת mavlink-router, תצורת ה-watchdog וה-journald, קבצי ה-service הקיימים
+(היחידה היחידה שנוספת היא `x500-mesh.service` החדשה, והיא לא מופעלת).
 
 ## פריסה
 

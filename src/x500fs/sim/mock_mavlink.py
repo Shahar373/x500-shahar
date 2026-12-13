@@ -31,6 +31,7 @@ from .simulator import SIM_PARAMS
 MSG_ID_TO_NAME = {v: k for k, v in {
     "SYS_STATUS": 1, "GPS_RAW_INT": 24, "ATTITUDE": 30, "GLOBAL_POSITION_INT": 33, "VFR_HUD": 74,
     "AUTOPILOT_VERSION": 148, "BATTERY_STATUS": 147, "EKF_STATUS_REPORT": 193, "HOME_POSITION": 242,
+    "EXTENDED_SYS_STATE": 245,
 }.items()}
 
 PREARM_BIT = 0x10000000
@@ -69,8 +70,13 @@ class MockAutopilot:
     def __init__(self, host: str = "127.0.0.1", port: int = 0, params: dict | None = None,
                  send_gcs_heartbeat: bool = True, armed: bool = False, respond_requests: bool = True,
                  prearm: str = "pass", prearm_texts: list[str] | None = None,
-                 second_vehicle: bool = False, chunked_text: str | None = None):
-        """prearm: pass | fail | unsupported | silent (no ACK) | imposter (only sysid 2 ACKs)."""
+                 second_vehicle: bool = False, chunked_text: str | None = None, flight_model: bool = False):
+        """prearm: pass | fail | unsupported | silent (no ACK) | imposter (only sysid 2 ACKs).
+
+        flight_model: also act on DO_SET_MODE / ARM_DISARM / NAV_TAKEOFF / SET_POSITION_TARGET_GLOBAL_INT
+        like a (very) simplified ArduCopter, for the LoRa command tests. Off by default: then every
+        such command is answered UNSUPPORTED, as before.
+        """
         self.params = dict(SIM_PARAMS if params is None else params)
         self.send_gcs_heartbeat = send_gcs_heartbeat
         self.armed = armed
@@ -80,6 +86,12 @@ class MockAutopilot:
         self.second_vehicle = second_vehicle
         self.chunked_text = chunked_text
         self.send_sys_status = True
+        self.flight_model = flight_model
+        self.mode = 0                  # custom_mode (STABILIZE)
+        self.landed_state = 1          # ON_GROUND
+        self.rel_alt_m = 0.0
+        self.refuse_arm = False
+        self.refuse_modes: set[int] = set()
         self.received: list[tuple[int, int, str, dict]] = []  # (sysid, compid, type, fields)
         self.paused = threading.Event()  # set = stop sending telemetry (simulated outage)
         self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -141,7 +153,7 @@ class MockAutopilot:
                 if not self.paused.is_set():
                     if now - last["hb"] >= 1.0:
                         last["hb"] = now
-                        ap.heartbeat_send(2, 3, 1 | 16 | (128 if self.armed else 0), 0, 3)
+                        ap.heartbeat_send(2, 3, 1 | 16 | (128 if self.armed else 0), self.mode, 4 if self.armed else 3)
                         if self.send_gcs_heartbeat:
                             gcs.heartbeat_send(6, 8, 0, 0, 4)
                         if self.second_vehicle:
@@ -210,6 +222,10 @@ class MockAutopilot:
         self.received.append((m.get_srcSystem(), m.get_srcComponent(), mtype, m.to_dict()))
         if not self.respond_requests:
             return
+        if mtype == "SET_POSITION_TARGET_GLOBAL_INT" and self.flight_model:
+            if self.armed and self.mode == 4 and self.landed_state == 2:
+                self.rel_alt_m = float(m.alt)
+            return
         if mtype == "PARAM_REQUEST_READ":
             name = m.param_id
             if name in self.params:
@@ -228,19 +244,42 @@ class MockAutopilot:
                 elif name == "EKF_STATUS_REPORT":
                     ap.ekf_status_report_send(1 | 2 | 4 | 8 | 16 | 32 | 512, 0.1, 0.1, 0.1, 0.05, 0)
                 elif name == "GLOBAL_POSITION_INT":
-                    ap.global_position_int_send(0, 320000000, 348000000, 50000, 0, 0, 0, 0, 0)
+                    ap.global_position_int_send(0, 320000000, 348000000, 50000 + int(self.rel_alt_m * 1000),
+                                                int(self.rel_alt_m * 1000), 0, 0, 0, 9000)
                 elif name == "HOME_POSITION":
                     ap.home_position_send(320000000, 348000000, 50000, 0, 0, 0, [1, 0, 0, 0], 0, 0, 0)
                 elif name == "BATTERY_STATUS":
                     ap.battery_status_send(0, 1, 3, 3200, [16400] + [65535] * 9, 90, 1200, -1, 97)
+                elif name == "EXTENDED_SYS_STATE":
+                    ap.extended_sys_state_send(0, self.landed_state)
                 elif name == "ATTITUDE":
                     ap.attitude_send(0, 0.02, -0.01, 1.57, 0, 0, 0)
                 elif name == "VFR_HUD":
                     ap.vfr_hud_send(0, 0, 90, 0, 12.5, 0)
             elif m.command == 401:
                 self._prearm_command(ap, m)
+            elif self.flight_model and m.command in (176, 400, 22):
+                self._flight_command(ap, m)
             else:
                 ap.command_ack_send(m.command, 3, 0, 0, m.get_srcSystem(), m.get_srcComponent())
+
+    def _flight_command(self, ap, m) -> None:
+        src = (m.get_srcSystem(), m.get_srcComponent())
+        result = 4  # FAILED
+        if m.command == 176:                                   # DO_SET_MODE
+            mode = int(m.param2)
+            if int(m.param1) & 1 and mode not in self.refuse_modes:
+                self.mode, result = mode, 0
+        elif m.command == 400:                                 # COMPONENT_ARM_DISARM
+            if int(m.param1) == 1:
+                if not self.refuse_arm and not self.armed:
+                    self.armed, result = True, 0
+            elif self.landed_state == 1 or int(m.param2) == 21196:
+                self.armed, result = False, 0
+        elif m.command == 22:                                  # NAV_TAKEOFF
+            if self.armed and self.mode == 4:
+                self.landed_state, self.rel_alt_m, result = 2, float(m.param7), 0
+        ap.command_ack_send(m.command, result, 0, 0, *src)
 
     def _prearm_command(self, ap, m) -> None:
         src = (m.get_srcSystem(), m.get_srcComponent())

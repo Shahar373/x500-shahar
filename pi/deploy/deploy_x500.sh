@@ -60,15 +60,18 @@ fi
 # ---------------------------------------------------------------- plan
 declare -a PLAN=()
 add() { PLAN+=("$1|$2|$3"); }   # src|dst|mode
-for f in x500-preflight x500-health x500-net x500-blackbox-status x500-diag x500-fc-detect x500-status; do
+for f in x500-preflight x500-health x500-net x500-blackbox-status x500-diag x500-fc-detect x500-status x500-mesh; do
     add "$PI_SRC/bin/$f" "$R/usr/local/bin/$f" 0755
 done
 for f in x500-blackbox x500-net-monitor x500-status x500-video-run; do
     add "$PI_SRC/bin/$f" "$R/opt/x500/bin/$f" 0755
 done
+# New unit (installed, never enabled or started by this script).
+add "$PI_SRC/etc/systemd/system/x500-mesh.service" "$R/etc/systemd/system/x500-mesh.service" 0644
 LIB_FILES=(x500fs/__init__.py x500fs/pi_side/__init__.py x500fs/pi_side/x500fs_collector.py
            x500fs/pi_side/x500fs_diag.py x500fs/transport/__init__.py x500fs/transport/mav_ingest.py
-           x500fs/transport/mavlink_client.py x500fs/transport/streams.py)
+           x500fs/transport/mavlink_client.py x500fs/transport/streams.py
+           x500fs/transport/meshtastic.py)
 while IFS= read -r rel; do LIB_FILES+=("$rel"); done < <(cd "$LIB_SRC" && find x500fs/core x500fs/pi_tools \
     -name '*.py' -not -path '*/__pycache__/*' | sort; cd "$LIB_SRC" && ls x500fs/profiles/*.json; \
     [ ! -f x500fs/profiles/__init__.py ] || echo x500fs/profiles/__init__.py)
@@ -119,4 +122,8 @@ echo "A running x500-video@<profile> keeps the OLD x500-video-run until it is st
 echo "(x500-video stop ; x500-video degraded). Camera choice: CAMERA= in /etc/x500/video.conf (default auto)."
 echo
 echo "Try:  x500-health ; x500-blackbox-status ; x500-preflight bench"
+echo
+echo "LoRa backup link (optional, docs/mesh.md): set MESH_* in $CONF, then"
+echo "  sudo x500-mesh --set-key   (paste the key from the desktop app) ; sudo x500-mesh --check"
+echo "  sudo systemctl daemon-reload && sudo systemctl enable --now x500-mesh"
 echo "Rollback: sudo cp -a $BACKUP/. $R/   (then restart the services above)"

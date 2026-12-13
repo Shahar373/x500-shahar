@@ -88,8 +88,22 @@ class ChecksView(QWidget):
         bar.addWidget(self.summary)
         lay.insertLayout(0, bar)
         self._cat_worst: dict[str, str] = {}
+        self._lora_only = False
 
-    def update_results(self, results: list[CheckResult]) -> None:
+    def update_results(self, results: list[CheckResult], lora_only: bool = False) -> None:
+        """In LoRa-only mode, hide the checks that have no evidence over LoRa (not applicable);
+        otherwise hide the LoRa-only category, which the full checks cover."""
+        self._lora_only = lora_only
+        if not lora_only:
+            results = [r for r in results if r.category != "lora"]
+            parent = self._cats.pop("lora", None)
+            if parent is not None:     # left from a LoRa-only connection
+                for i in range(parent.childCount()):
+                    cid = parent.child(i).data(0, Qt.UserRole)
+                    self._items.pop(cid, None)
+                    self._results.pop(cid, None)
+                self._cat_worst.pop("lora", None)
+                self.tree.invisibleRootItem().removeChild(parent)
         bold = QFont()
         bold.setBold(True)
         by_cat: dict[str, list[CheckResult]] = {}
@@ -181,6 +195,8 @@ class ChecksView(QWidget):
                 item = parent.child(i)
                 r = self._results.get(item.data(0, Qt.UserRole))
                 hide = only and r is not None and r.status.value not in PROBLEMS
+                if self._lora_only:
+                    hide = hide or (r is not None and r.status.value == "NOT_APPLICABLE")
                 item.setHidden(hide)
                 visible += not hide
             parent.setHidden(visible == 0)

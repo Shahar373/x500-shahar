@@ -31,3 +31,18 @@ BLACKBOX_RETENTION_DAYS=""   # empty = keep every file (no deletion); a number =
 
 # --- watchdog ---
 WATCHDOG_EXPECTED="15s"      # RuntimeWatchdogSec configured in /etc/systemd/system.conf.d/60-x500-watchdog.conf
+
+# --- LoRa backup link: x500-mesh (Meshtastic T-Echo on USB), see docs/mesh.md ---
+MESH_PORT=""                 # /dev/serial/by-id/... of the T-Echo (x500-mesh --list-ports). Never the Pixhawk:
+                             # a port that resolves to FC_BYID_GLOB is refused.
+MESH_CHANNEL=0               # Meshtastic channel index (a private channel with its own PSK on both radios)
+MESH_DEST=""                 # node id of the laptop's T-Echo, e.g. !a1b2c3d4; empty = broadcast on the channel
+MESH_PEER=""                 # accept laptop packets only from this node id (optional; packets are signed anyway)
+MESH_INTERVAL=10             # seconds between telemetry packets while armed (min 3; mind LoRa airtime / duty cycle)
+MESH_INTERVAL_IDLE=30        # ... while disarmed (a status request always gets an immediate answer)
+MESH_KEY_FILE="/etc/x500/mesh.key"   # shared HMAC key: sudo x500-mesh --set-key (root, mode 600)
+MESH_COMMANDS=0              # 1 = accept the signed LoRa commands (RTL/LAND/BRAKE/LOITER/DISARM/ARM+TAKEOFF/SET_ALT)
+MESH_MIN_ALT=2               # metres, relative to home: limits for ARM+TAKEOFF and SET_ALT
+MESH_MAX_ALT=30
+MESH_CMD_MAX_TELEM_AGE=60    # a command must refer to telemetry this Pi sent within this many seconds
+MESH_COMPID=27               # MAVLink compid of x500-mesh (sysid = MAVLINK_SYSID)

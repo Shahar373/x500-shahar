@@ -39,6 +39,8 @@
 | `link.mavlink_heartbeat` | HEARTBEAT מבקר הטיסה | **קריטי**<br>`max_age_s`=3.0 | **קריטי**<br>`max_age_s`=3.0 | ArduPilot שולח HEARTBEAT בקצב 1Hz. שלוש הודעות שלא הגיעו נחשבות לנתון ישן. |
 | `link.telemetry` | טלמטריה נדרשת | **קריטי**<br>`max_age_s`={"SYS_STATUS": 5, "GPS_RAW_INT": 5, "EKF_STATUS_REPORT": 5} | **קריטי**<br>`max_age_s`={"SYS_STATUS": 5, "GPS_RAW_INT": 5, "EKF_STATUS_REPORT": 5, "GLOBAL_POSITION_INT": 5} |  |
 | `link.gcs_peer` | תחנת קרקע (Mission Planner) בקישור | מושבת | לא קריטי | Mission Planner אחראי על השליטה בטיסה. אם לא נראה HEARTBEAT של תחנת קרקע בקישור הזה, ייתכן שהוא מחובר בנתיב אחר - לכן רק אזהרה. |
+| `link.lora_radio` | מכשיר LoRa במחשב (T-Echo) | לא קריטי | לא קריטי |  |
+| `link.lora_peer` | קישור LoRa ל-Pi (טלמטריה חתומה) | לא קריטי<br>`stale_s`=35<br>`warn_rssi_dbm`=-115<br>`warn_snr_db`=-10 | לא קריטי<br>`stale_s`=35<br>`warn_rssi_dbm`=-115<br>`warn_snr_db`=-10 | מדיניות ברירת מחדל: טלמטריה נשלחת כל 10 שניות (MESH_INTERVAL), ולכן 35 שניות הן כשלוש חבילות שלא הגיעו. RSSI/SNR: מתחת לערכים האלה קישור LoRa ב-LongFast מתקרב לגבול הקליטה. הקישור לא קריטי כי הוא גיבוי לסלולר; ניתן לשנות. |
 
 ## Pixhawk וניווט
 
@@ -80,4 +82,14 @@
 |---|---|---|---|---|
 | `video.stream` | זרם וידאו חי | לא קריטי<br>`min_fps`=null | לא קריטי<br>`min_fps`=null |  |
 | `video.pi_service` | שירות הווידאו ב-Pi (x500-video) ומקודד | לא קריטי<br>`progress_max_age_s`=3 | לא קריטי<br>`progress_max_age_s`=3 | x500-video הקיים: progress שעודכן ב-3 שניות האחרונות. כאן זה רק ראיה לצד ה-Pi, לא לתמונה חיה במחשב. |
+
+## מצב הרחפן דרך LoRa
+
+| מזהה | בדיקה | ספסל (bench) | טיסה (flight) | הצדקה |
+|---|---|---|---|---|
+| `lora.vehicle` | בקר טיסה (דרך LoRa) | לא קריטי<br>`stale_s`=35 | לא קריטי<br>`stale_s`=35 | מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי. |
+| `lora.gps` | GPS (דרך LoRa) | לא קריטי<br>`stale_s`=35 | לא קריטי<br>`stale_s`=35 | מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי. |
+| `lora.ekf` | EKF: דגלים (דרך LoRa) | לא קריטי<br>`stale_s`=35 | לא קריטי<br>`stale_s`=35 | מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי. |
+| `lora.battery` | סוללה (דרך LoRa) | לא קריטי<br>`stale_s`=35 | לא קריטי<br>`stale_s`=35 | מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי. |
+| `lora.cellular` | סלולר ותחנת קרקע (כפי שה-Pi מדווח) | לא קריטי<br>`stale_s`=35 | לא קריטי<br>`stale_s`=35 | מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי. |
 
