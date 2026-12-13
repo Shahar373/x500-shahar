@@ -93,9 +93,16 @@ class MainWindow(QMainWindow):
         self.act_report.triggered.connect(self._export_report)
         self.act_settings = QAction("הגדרות", self)
         self.act_settings.triggered.connect(self._open_settings)
+        self.act_router = QAction("הפעל mavlink-router מחדש", self)
+        self.act_router.setToolTip("מוצג רק כש-systemd ב-Pi מדווח ש-mavlink-router נפל (failed/inactive).")
+        self.act_router.triggered.connect(self._restart_router)
+        self.act_router.setVisible(False)
         for a in (self.act_connect, self.act_lora, self.act_preflight, self.act_video, self.act_report,
-                  self.act_settings):
+                  self.act_settings, self.act_router):
             tb.addAction(a)
+        btn = tb.widgetForAction(self.act_router)
+        if isinstance(btn, QToolButton):
+            btn.setObjectName("danger")
         btn = tb.widgetForAction(self.act_connect)
         if isinstance(btn, QToolButton):
             btn.setObjectName("primary")
@@ -165,8 +172,8 @@ class MainWindow(QMainWindow):
         self.mesh = MeshPanel()
         self.mesh.status_requested.connect(self._mesh_status)
         self.mesh.command_requested.connect(self._mesh_command)
-        self.tabs.addTab(self.video, "מצלמה")
         self.tabs.addTab(self.telemetry, "טלמטריה")
+        self.tabs.addTab(self.video, "מצלמה")  # opened when video starts
         self.mesh_tab = scrollable(self.mesh)
         self.tabs.addTab(self.mesh_tab, "LoRa")
         self.tabs.addTab(scrollable(self.manual), "רשימה ידנית")
@@ -259,6 +266,23 @@ class MainWindow(QMainWindow):
         self.ctl.stop_video()
         self.video.set_running(False)
         self.act_video.setText("הפעל וידאו")
+
+    def _restart_router(self) -> None:
+        gate = self.ctl.router_gate()
+        if not gate.allowed:
+            QMessageBox.information(self, "mavlink-router", gate.reason)
+            return
+        text = (f"systemd ב-Pi מדווח ש-mavlink-router נפל ({gate.reason}).\n\n"
+                "בלי mavlink-router אין קישור לבקר הטיסה (גם ל-Mission Planner), ולכן לא ניתן לוודא שהרחפן אינו חמוש.\n"
+                "האפליקציה תבדוק שוב את המצב ותשלח רק: sudo -n systemctl start mavlink-router.service "
+                "(ו-reset-failed אם נדרש). שירות שרץ לא ייפגע.\n\nלהפעיל מחדש?")
+        if QMessageBox.question(self, "הפעלת mavlink-router מחדש", text) != QMessageBox.Yes:
+            return
+        gate = self.ctl.restart_mavlink_router()
+        if not gate.allowed:
+            QMessageBox.information(self, "mavlink-router", gate.reason)
+        else:
+            self.statusBar().showMessage("מפעיל את mavlink-router מחדש…", 8000)
 
     def _on_frame(self) -> None:
         self.bridge.frame_consumed()
@@ -467,6 +491,7 @@ class MainWindow(QMainWindow):
         # buttons
         self.act_preflight.setEnabled(ctl.connected)
         self.act_video.setEnabled(ctl.connected and not ctl.lora_only)
+        self.act_router.setVisible(ctl.router_gate().allowed)
         self.act_lora.setEnabled(not ctl.connected)
         self.lora_banner.setVisible(ctl.connected and ctl.lora_only)
         self.btn_upgrade.setVisible(ctl.upgrade_available())
