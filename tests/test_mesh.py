@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import queue
+import sys
 import threading
 import time
 
@@ -236,6 +237,7 @@ def test_counter_file_rejects_replay_and_survives_restart(tmp_path):
     assert not pimesh.CounterFile(tmp_path / "s" / "counter").accept(11)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes; the Pi side runs on Linux only")
 def test_key_file_permissions(tmp_path):
     p = str(tmp_path / "mesh.key")
     k = proto.new_key()
