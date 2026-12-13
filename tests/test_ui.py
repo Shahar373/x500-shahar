@@ -157,3 +157,34 @@ def test_light_theme_even_when_windows_is_in_dark_mode(app):
         assert pal.color(role).lightness() < 80, role       # dark text
     for role in (QPalette.Window, QPalette.Base, QPalette.Button):
         assert pal.color(role).lightness() > 220, role      # light backgrounds
+
+
+def test_lora_only_banner_and_upgrade(app, tmp_path):
+    from x500fs.settings import SettingsStore
+    from x500fs.ui.main_window import MainWindow
+
+    store = SettingsStore(tmp_path / "cfg")
+    s = store.load()
+    s.simulation = True
+    s.mesh.enabled = True
+    s.reports_dir = str(tmp_path / "reports")
+    store.save(s)
+    w = MainWindow(store)
+    w.show()
+    assert w.act_lora.isEnabled() and not w.lora_banner.isVisible()
+    w._connect_lora_only()
+    try:
+        assert w.ctl.lora_only and w.lora_banner.isVisible()
+        assert w.tabs.currentWidget() is w.mesh_tab
+        assert not w.act_video.isEnabled() and not w.act_lora.isEnabled()
+        end = time.monotonic() + 10
+        while time.monotonic() < end and not w.btn_upgrade.isVisible():
+            pump(app, 0.2)
+            w.refresh()
+        assert w.btn_upgrade.isVisible()
+        assert "LoRa" in w.conn_val.text() and "LoRa" in w.auto_val.text()
+        w._upgrade_to_full()
+        assert not w.ctl.lora_only and not w.lora_banner.isVisible()
+    finally:
+        w.ctl.disconnect()
+        w.close()

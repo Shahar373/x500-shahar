@@ -61,7 +61,9 @@ class ChecksView(QWidget):
         self.tree.currentItemChanged.connect(self._show_details)
         self.details.setHtml("<p style='color:#5f6b7a'>בחר בדיקה כדי לראות הסבר, ראיות ומגבלות.</p>")
 
-    def update_results(self, results: list[CheckResult]) -> None:
+    def update_results(self, results: list[CheckResult], lora_only: bool = False) -> None:
+        """In LoRa-only mode, hide the checks that have no evidence over LoRa (not applicable);
+        otherwise hide the LoRa-only category, which the full checks cover."""
         bold = QFont()
         bold.setBold(True)
         by_cat: dict[str, list[CheckResult]] = {}
@@ -88,6 +90,8 @@ class ChecksView(QWidget):
             parent.setFont(0, bold)
             parent.setText(1, CATEGORIES[cat])
             parent.setText(2, " · ".join(f"{STATUS_HE[k]} {v}" for k, v in counts.items()))
+            parent.setHidden((cat == "lora" and not lora_only) or
+                             (lora_only and all(r.status.value == "NOT_APPLICABLE" for r in rows)))
             for r in rows:
                 item = self._items.get(r.check_id)
                 if item is None:
@@ -107,6 +111,7 @@ class ChecksView(QWidget):
                 item.setText(4, bidi(r.source))
                 item.setToolTip(4, r.source)
                 item.setText(5, bidi(fmt_age(r.age_s)))
+                item.setHidden(lora_only and r.status.value == "NOT_APPLICABLE")
         cur = self.tree.currentItem()
         if cur is not None:
             self._show_details(cur, None)

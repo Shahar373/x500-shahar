@@ -358,6 +358,36 @@
       "warn_rssi_dbm": -115,
       "warn_snr_db": -10,
       "rationale": "מדיניות ברירת מחדל: טלמטריה נשלחת כל 10 שניות (MESH_INTERVAL), ולכן 35 שניות הן כשלוש חבילות שלא הגיעו. RSSI/SNR: מתחת לערכים האלה קישור LoRa ב-LongFast מתקרב לגבול הקליטה. הקישור לא קריטי כי הוא גיבוי לסלולר; ניתן לשנות."
+    },
+    "lora.vehicle": {
+      "enabled": true,
+      "critical": false,
+      "stale_s": 35,
+      "rationale": "מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי."
+    },
+    "lora.gps": {
+      "enabled": true,
+      "critical": false,
+      "stale_s": 35,
+      "rationale": "מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי."
+    },
+    "lora.ekf": {
+      "enabled": true,
+      "critical": false,
+      "stale_s": 35,
+      "rationale": "מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי."
+    },
+    "lora.battery": {
+      "enabled": true,
+      "critical": false,
+      "stale_s": 35,
+      "rationale": "מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי."
+    },
+    "lora.cellular": {
+      "enabled": true,
+      "critical": false,
+      "stale_s": 35,
+      "rationale": "מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי."
     }
   }
 }

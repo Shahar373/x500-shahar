@@ -83,3 +83,13 @@
 | `video.stream` | זרם וידאו חי | לא קריטי<br>`min_fps`=null | לא קריטי<br>`min_fps`=null |  |
 | `video.pi_service` | שירות הווידאו ב-Pi (x500-video) ומקודד | לא קריטי<br>`progress_max_age_s`=3 | לא קריטי<br>`progress_max_age_s`=3 | x500-video הקיים: progress שעודכן ב-3 שניות האחרונות. כאן זה רק ראיה לצד ה-Pi, לא לתמונה חיה במחשב. |
 
+## מצב הרחפן דרך LoRa
+
+| מזהה | בדיקה | ספסל (bench) | טיסה (flight) | הצדקה |
+|---|---|---|---|---|
+| `lora.vehicle` | בקר טיסה (דרך LoRa) | לא קריטי<br>`stale_s`=35 | לא קריטי<br>`stale_s`=35 | מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי. |
+| `lora.gps` | GPS (דרך LoRa) | לא קריטי<br>`stale_s`=35 | לא קריטי<br>`stale_s`=35 | מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי. |
+| `lora.ekf` | EKF: דגלים (דרך LoRa) | לא קריטי<br>`stale_s`=35 | לא קריטי<br>`stale_s`=35 | מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי. |
+| `lora.battery` | סוללה (דרך LoRa) | לא קריטי<br>`stale_s`=35 | לא קריטי<br>`stale_s`=35 | מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי. |
+| `lora.cellular` | סלולר ותחנת קרקע (כפי שה-Pi מדווח) | לא קריטי<br>`stale_s`=35 | לא קריטי<br>`stale_s`=35 | מצב LoRa בלבד: הספים נלקחים מהבדיקות המלאות המקבילות (gps.fix, ekf.status, batt.remaining, battery). 35 שניות = כשלוש חבילות טלמטריה שלא הגיעו. לעולם לא קריטי. |
+

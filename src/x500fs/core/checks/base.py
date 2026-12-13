@@ -26,6 +26,7 @@ CATEGORIES = {
     "fc": "Pixhawk וניווט",
     "battery": "סוללה ותצורה",
     "video": "וידאו",
+    "lora": "מצב הרחפן דרך LoRa",
 }
 CATEGORY_ORDER = list(CATEGORIES)
 
@@ -52,7 +53,7 @@ class DroneConfig:
     ping_target_configured: bool = False
     zte_gateway_configured: bool = False
     ground_ip_configured: bool = False
-    evaluator: str = "desktop"         # desktop (the app) | pi_local (x500-preflight on the Pi)
+    evaluator: str = "desktop"         # desktop (the app) | pi_local (x500-preflight on the Pi) | lora_only
     zte_gateway: str = ""              # configured values, verified against what the Pi observes
     ground_ip: str = ""
     lte_interface: str = "eth1"
@@ -63,7 +64,12 @@ class DroneConfig:
 # Checks that measure the desktop app's own link/view. On the Pi they cannot be
 # observed, so x500-preflight reports them as not applicable (and says so).
 DESKTOP_ONLY = {"pi.reachable", "link.path", "link.rtt", "link.interruptions", "video.stream",
-                "link.lora_radio", "link.lora_peer"}
+                "link.lora_radio", "link.lora_peer",
+                "lora.vehicle", "lora.gps", "lora.ekf", "lora.battery", "lora.cellular"}
+
+# The only checks that have evidence in LoRa-only mode (no SSH, no MAVLink on this computer).
+LORA_ONLY = {"link.lora_radio", "link.lora_peer",
+             "lora.vehicle", "lora.gps", "lora.ekf", "lora.battery", "lora.cellular"}
 
 
 @dataclass
@@ -315,6 +321,18 @@ def evaluate(ctx: Ctx) -> list[CheckResult]:
                 source="x500-preflight (Pi)", configured=True,
             ))
             continue
+        if ctx.drone.evaluator == "lora_only":
+            # Reduced telemetry is a backup view, never a preflight: nothing is critical, so the
+            # overall result cannot become "passed".
+            critical = False
+            if d.id not in LORA_ONLY:
+                results.append(CheckResult(
+                    check_id=d.id, category=d.category, title=d.title,
+                    status=Status.NOT_APPLICABLE, critical=False,
+                    explanation="לא זמין בחיבור 'LoRa בלבד': הנתון דורש SSH או MAVLink מלא דרך הסלולר.",
+                    source="LoRa בלבד", configured=True,
+                ))
+                continue
         try:
             r = d.fn(ctx, cfg)
         except Unavailable as u:

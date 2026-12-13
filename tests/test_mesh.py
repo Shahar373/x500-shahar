@@ -556,3 +556,133 @@ def test_failed_radio_send_does_not_consume_a_sequence_number(tmp_path):
                                pimesh.CommandExecutor(None, pimesh.Limits()), pimesh.CounterFile(tmp_path / "c"))
     svc.radio = DeadRadio()
     assert svc._send(proto.T_TEXT, proto.encode_text(4, "x")) is None and svc.seq == 0
+
+
+# ---------------------------------------------------------------------------- LoRa-only connection mode
+def _lora_store(**telem):
+    store = ObservationStore(simulated=False)
+    store.put("mesh.radio", {"state": "ready", "port": "COM5", "my_node_str": "!0000b002"}, "LoRa", simulated=False)
+    store.put("mesh.stats", {"telem": 3, "lost": 0, "bad_tag": 0}, "LoRa", simulated=False)
+    base = dict(vehicle_link=True, armed=False, custom_mode=5, landed_state=1, gps_fix=3, satellites=14,
+                ekf_flags=0x3FF & ~0x80, batt_v=16.4, batt_pct=95, batt_a=0.8, lte=1, pi_temp_c=50.0)
+    base.update(telem)
+    t = proto.decode_telem(proto.encode_telem(proto.Telem(**base))).to_dict()
+    store.put("mesh.telem", {**t, "radio": {"rssi": -90, "snr": 5.0, "hops": 0}}, "LoRa", simulated=False)
+    return store
+
+
+def _eval(store, **kw):
+    from helpers import drone
+    from x500fs.core import profile as profile_mod
+    from x500fs.core.checks import Ctx, evaluate
+    from x500fs.core.status import aggregate
+
+    prof, _ = profile_mod.load("flight", None)
+    res = evaluate(Ctx(store.snapshot(), prof, drone(mesh_enabled=True, **kw)))
+    return {r.check_id: r for r in res}, aggregate(res)
+
+
+def test_lora_only_evaluation_uses_lora_checks_and_never_passes():
+    from x500fs.core.checks.base import LORA_ONLY
+
+    res, overall = _eval(_lora_store(), evaluator="lora_only")
+    for cid, r in res.items():
+        assert not r.critical
+        if cid not in LORA_ONLY:
+            assert r.status.value == "NOT_APPLICABLE", cid
+    for cid in ("lora.vehicle", "lora.gps", "lora.ekf"):
+        assert res[cid].status.value == "PASS", (cid, res[cid].explanation)
+    assert res["lora.cellular"].status.value == "WARN"                 # LTE down
+    assert res["lora.battery"].status.value == "UNKNOWN"               # flight profile has no cell count
+    assert overall.status.value != "PASS" and overall.status.value != "PASS_WITH_WARNINGS"
+
+
+def test_lora_checks_use_full_check_thresholds_and_staleness(monkeypatch):
+    res, _ = _eval(_lora_store(gps_fix=2, ekf_flags=0x01, vehicle_link=False), evaluator="lora_only")
+    assert res["lora.gps"].status.value == "FAIL"                      # gps.fix min_fix_type = 3
+    assert res["lora.ekf"].status.value == "FAIL"                      # ekf.status required flags
+    assert res["lora.vehicle"].status.value == "FAIL"
+    store = _lora_store()
+    real = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real() + 120)
+    snap_res, _ = _eval(store, evaluator="lora_only")
+    assert snap_res["lora.gps"].status.value == "UNKNOWN"              # stale telemetry is never "passed"
+
+
+def test_lora_checks_not_applicable_in_full_mode():
+    res, _ = _eval(_lora_store())
+    assert all(res[c].status.value == "NOT_APPLICABLE" for c in res if c.startswith("lora."))
+
+
+def test_lora_only_connect_refused_without_setup(tmp_path, monkeypatch):
+    from x500fs import credentials
+    from x500fs.controller import Controller, Listener
+    from x500fs.settings import SettingsStore
+
+    notices = []
+
+    class Rec(Listener):
+        def on_notice(self, level, text):
+            notices.append((level, text))
+    st = SettingsStore(tmp_path)
+    ctl = Controller(st, Rec())
+    ctl.connect_lora_only()                                            # LoRa disabled
+    assert not ctl.connected and notices[-1][0] == "error"
+    ctl.settings.mesh.enabled, ctl.settings.mesh.port = True, "COM5"
+    monkeypatch.setattr(credentials, "get", lambda ident: None)
+    ctl.connect_lora_only()                                            # no shared key
+    assert not ctl.connected and "מפתח" in notices[-1][1]
+    assert not ctl.settings.is_configured()                            # ... yet no Pi address is ever required
+
+
+def test_lora_only_simulation_shows_only_lora_and_upgrades(tmp_path):
+    from x500fs.controller import Controller
+    from x500fs.settings import SettingsStore
+
+    st = SettingsStore(tmp_path)
+    s = st.load()
+    s.simulation = True
+    s.mesh.enabled = True
+    s.mesh.commands_enabled = True
+    st.save(s)
+    ctl = Controller(st)
+    ctl.connect_lora_only()
+    try:
+        assert ctl.connected and ctl.lora_only
+        assert wait_for(lambda: ctl.store.get("mesh.telem"), 10)
+        assert ctl.store.get("mav.msg.HEARTBEAT") is None              # nothing but LoRa reaches this computer
+        assert ctl.store.get("pi.ssh") is None
+        assert not ctl.camera_gate().allowed
+        assert ctl.drone_config().evaluator == "lora_only"
+        results, overall, _ = ctl.evaluate()
+        assert overall.status.value not in ("PASS", "PASS_WITH_WARNINGS")
+        assert {r.check_id: r for r in results}["lora.vehicle"].status.value == "PASS"
+        assert ctl.mesh_command(proto.CMD_RTL) is None
+        res = wait_for(lambda: (c := ctl.store.get("mesh.cmd")) and c.value.get("final") and c.value, 10)
+        assert res["state"] == "SIMULATED"
+        assert ctl.upgrade_available()                                 # simulated Pi reports LTE + Tailscale up
+        ctl.upgrade_to_full()
+        assert not ctl.lora_only and ctl.drone_config().evaluator == "desktop"
+        assert wait_for(lambda: ctl.store.get("mav.msg.HEARTBEAT"), 10)
+        assert ctl.mesh_active()                                       # the LoRa link keeps running
+    finally:
+        ctl.disconnect()
+    assert not ctl.lora_only
+
+
+def test_lora_only_report_is_marked(tmp_path):
+    from x500fs.controller import Controller
+    from x500fs.settings import SettingsStore
+
+    st = SettingsStore(tmp_path)
+    s = st.load()
+    s.simulation, s.mesh.enabled, s.reports_dir = True, True, str(tmp_path / "r")
+    st.save(s)
+    ctl = Controller(st)
+    ctl.connect_lora_only()
+    try:
+        jp, hp = ctl.export_report(tmp_path / "r")
+    finally:
+        ctl.disconnect()
+    assert "חיבור LoRa בלבד" in hp.read_text(encoding="utf-8")
+    assert '"lora_only": true' in jp.read_text(encoding="utf-8")

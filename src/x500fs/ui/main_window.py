@@ -8,7 +8,7 @@ import time
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QDesktopServices, QIcon, QKeySequence
 from PySide6.QtWidgets import (
-    QComboBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QSplitter, QTabWidget, QToolBar,
+    QComboBox, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton, QSplitter, QTabWidget, QToolBar,
     QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -79,6 +79,10 @@ class MainWindow(QMainWindow):
         self.act_connect = QAction("התחבר", self)
         self.act_connect.setShortcut(QKeySequence("Ctrl+K"))
         self.act_connect.triggered.connect(self._toggle_connect)
+        self.act_lora = QAction("התחבר ב-LoRa בלבד", self)
+        self.act_lora.setToolTip("חיבור דרך קישור ה-LoRa בלבד, בלי SSH ובלי MAVLink: טלמטריה מצומצמת ופקודות LoRa. "
+                                 "לא דורש הגדרת כתובת Pi. לשימוש כשהסלולר לא זמין.")
+        self.act_lora.triggered.connect(self._connect_lora_only)
         self.act_preflight = QAction("הרץ בדיקה", self)
         self.act_preflight.setShortcut(QKeySequence("F5"))
         self.act_preflight.triggered.connect(self._run_preflight)
@@ -89,7 +93,8 @@ class MainWindow(QMainWindow):
         self.act_report.triggered.connect(self._export_report)
         self.act_settings = QAction("הגדרות", self)
         self.act_settings.triggered.connect(self._open_settings)
-        for a in (self.act_connect, self.act_preflight, self.act_video, self.act_report, self.act_settings):
+        for a in (self.act_connect, self.act_lora, self.act_preflight, self.act_video, self.act_report,
+                  self.act_settings):
             tb.addAction(a)
         btn = tb.widgetForAction(self.act_connect)
         if isinstance(btn, QToolButton):
@@ -118,8 +123,23 @@ class MainWindow(QMainWindow):
         self.err_banner.setObjectName("errorBanner")
         self.err_banner.setWordWrap(True)
         self.err_banner.hide()
+        self.lora_banner = QFrame()
+        self.lora_banner.setObjectName("loraBanner")
+        lb = QHBoxLayout(self.lora_banner)
+        lb.setContentsMargins(8, 4, 8, 4)
+        self.lora_banner_text = QLabel("חיבור LoRa בלבד: טלמטריה מצומצמת ופקודות LoRa. אין SSH, MAVLink או וידאו - "
+                                       "זו תמונת מצב לגיבוי, לא בדיקה לפני טיסה.")
+        self.lora_banner_text.setWordWrap(True)
+        self.btn_upgrade = QPushButton("הסלולר חזר - עבור לחיבור מלא")
+        self.btn_upgrade.setToolTip("מפעיל SSH ו-MAVLink דרך הסלולר, בלי לנתק את קישור ה-LoRa.")
+        self.btn_upgrade.clicked.connect(self._upgrade_to_full)
+        self.btn_upgrade.hide()
+        lb.addWidget(self.lora_banner_text, 1)
+        lb.addWidget(self.btn_upgrade)
+        self.lora_banner.hide()
         root.addWidget(self.sim_banner)
         root.addWidget(self.err_banner)
+        root.addWidget(self.lora_banner)
 
         cards = QHBoxLayout()
         c1, self.conn_val, self.conn_sub = _card("חיבור")
@@ -147,7 +167,8 @@ class MainWindow(QMainWindow):
         self.mesh.command_requested.connect(self._mesh_command)
         self.tabs.addTab(self.video, "מצלמה")
         self.tabs.addTab(self.telemetry, "טלמטריה")
-        self.tabs.addTab(scrollable(self.mesh), "LoRa")
+        self.mesh_tab = scrollable(self.mesh)
+        self.tabs.addTab(self.mesh_tab, "LoRa")
         self.tabs.addTab(scrollable(self.manual), "רשימה ידנית")
         self.tabs.addTab(self.messages, "הודעות")
         split.addWidget(self.tabs)
@@ -196,6 +217,22 @@ class MainWindow(QMainWindow):
                 return
             self.messages.clear()
             self.ctl.connect()
+
+    def _connect_lora_only(self) -> None:
+        if self.ctl.connected:
+            return
+        self.messages.clear()
+        self.ctl.connect_lora_only()
+        if self.ctl.connected:
+            self.tabs.setCurrentWidget(self.mesh_tab)
+
+    def _upgrade_to_full(self) -> None:
+        if not self.ctl.settings.simulation and not self.ctl.settings.is_configured():
+            QMessageBox.information(self, "הגדרות חסרות", "יש להזין כתובת ושם משתמש של ה-Pi בהגדרות לפני חיבור מלא.")
+            self._open_settings()
+            return
+        self.ctl.upgrade_to_full()
+        self.refresh()
 
     def _run_preflight(self) -> None:
         self.ctl.run_preflight()
@@ -372,13 +409,23 @@ class MainWindow(QMainWindow):
         ctl = self.ctl
         results, overall, snap = ctl.evaluate()
         self._last_results, self._last_overall = results, overall
-        self.checks.update_results(results)
+        self.checks.update_results(results, lora_only=ctl.lora_only)
         # connection card
         sim = ctl.simulation
         if not ctl.connected:
             self.conn_val.setText("לא מחובר")
             self.conn_val.setStyleSheet("color:#5f6b7a")
             self.conn_sub.setText(ctl.settings.drone_name)
+        elif ctl.lora_only:
+            t = snap.get("mesh.telem")
+            age = t.age(snap.now_mono) if t else None
+            fresh = age is not None and age <= ctl.settings.mesh.stale_after_s
+            self.conn_val.setText(("סימולציה · " if sim else "") + ("LoRa בלבד" if fresh else "LoRa בלבד · ממתין לטלמטריה"))
+            self.conn_val.setStyleSheet("color:#b26a00")
+            radio = snap.get("mesh.radio")
+            rstate = radio.value.get("state") if radio and isinstance(radio.value, dict) else "?"
+            self.conn_sub.setText(f"{ctl.settings.drone_name} · T-Echo {rstate} · "
+                                  + ("אין טלמטריה עדיין" if age is None else f"טלמטריה לפני {age:.0f}s"))
         else:
             ssh = snap.get("pi.ssh")
             link = snap.get("mav.link")
@@ -391,7 +438,8 @@ class MainWindow(QMainWindow):
             self.conn_sub.setText(f"{ctl.settings.drone_name} · ⁦{host}⁩ · SSH {ssh_state} · MAVLink {mav_state}")
         # overall card
         st = overall.status.value
-        self.auto_val.setText(OVERALL_HE[st] if ctl.connected or st != "INCOMPLETE" else "לא מחובר - אין נתונים")
+        self.auto_val.setText("LoRa בלבד - לא בדיקה מלאה" if ctl.lora_only else
+                              (OVERALL_HE[st] if ctl.connected or st != "INCOMPLETE" else "לא מחובר - אין נתונים"))
         self.auto_val.setStyleSheet(f"color:{OVERALL_COLORS[st]}")
         c = overall.counts
         sub = f"עבר {c['PASS']} · אזהרה {c['WARN']} · נכשל {c['FAIL']} · לא ידוע {c['UNKNOWN']}"
@@ -418,7 +466,10 @@ class MainWindow(QMainWindow):
                               + (" · וידאו נדרש" if p.video_required else ""))
         # buttons
         self.act_preflight.setEnabled(ctl.connected)
-        self.act_video.setEnabled(ctl.connected)
+        self.act_video.setEnabled(ctl.connected and not ctl.lora_only)
+        self.act_lora.setEnabled(not ctl.connected)
+        self.lora_banner.setVisible(ctl.connected and ctl.lora_only)
+        self.btn_upgrade.setVisible(ctl.upgrade_available())
         self.act_connect.setText("נתק" if ctl.connected else ("התחבר לסימולציה" if ctl.settings.simulation else "התחבר"))
         # panels
         video = ctl.video_worker().status() if ctl.video_worker() else None
