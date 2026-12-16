@@ -359,6 +359,9 @@ class Controller:
             key = mesh_proto.new_key()
             store = sim_source or self.store
 
+            if common["dest"] == mt.BROADCAST:
+                common["dest"] = 0x51A0002          # the simulated drone T-Echo (shutdown buttons need a node)
+
             def factory(**cb):
                 return SimMeshRadio(store, key, **cb)
             self._mesh = MeshGround(self.store, self.session, key=key, radio_factory=factory,
@@ -401,6 +404,34 @@ class Controller:
             return why
         try:
             self._mesh.send_command(cmd, alt_m)
+        except (RuntimeError, ValueError, ConnectionError) as e:
+            return str(e)
+        return None
+
+    # T-Echo shutdown (Meshtastic admin; independent of x500-mesh and of the LoRa HMAC key)
+    SHUTDOWN_GUARD_S = 300.0
+
+    def mesh_shutdown_ready(self, target: str) -> str | None:
+        """target: 'remote' (drone T-Echo), 'local' (laptop T-Echo) or 'both'. None when allowed."""
+        if self._mesh is None:
+            return "קישור ה-LoRa לא פעיל (התחבר, או 'התחבר ב-LoRa בלבד')"
+        if target in ("remote", "both"):
+            o = self.store.get("mesh.telem")
+            if o is not None and isinstance(o.value, dict) and o.age(time.monotonic()) <= self.SHUTDOWN_GUARD_S:
+                t = o.value
+                if t.get("armed") or t.get("landed_state") in (2, 3, 4):
+                    return ("הטלמטריה האחרונה מראה שהרחפן חמוש או באוויר. "
+                            "אסור לכבות את ה-LoRa שלו בזמן טיסה")
+        return self._mesh.shutdown_ready("remote" if target == "both" else target)
+
+    def mesh_shutdown(self, target: str) -> str | None:
+        """Explicit, confirmed user action. Returns an error text or None."""
+        why = self.mesh_shutdown_ready(target)
+        if why:
+            return why
+        targets = {"remote": ("remote",), "local": ("local",), "both": ("remote", "local")}[target]
+        try:
+            self._mesh.shutdown(targets)
         except (RuntimeError, ValueError, ConnectionError) as e:
             return str(e)
         return None

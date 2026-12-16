@@ -18,7 +18,7 @@ from ..settings import SettingsStore
 from .bridge import UiBridge
 from .checks_view import ChecksView
 from .dialogs import HostKeyDialog, SettingsDialog
-from .mesh_panel import MeshPanel, confirm_command
+from .mesh_panel import MeshPanel, confirm_command, confirm_shutdown
 from .panels import ManualPanel, MessagesPanel, TelemetryPanel, scrollable, severity_name
 from .style import OVERALL_COLORS, OVERALL_HE
 from .video_view import VideoPanel
@@ -172,6 +172,7 @@ class MainWindow(QMainWindow):
         self.mesh = MeshPanel()
         self.mesh.status_requested.connect(self._mesh_status)
         self.mesh.command_requested.connect(self._mesh_command)
+        self.mesh.shutdown_requested.connect(self._mesh_shutdown)
         self.tabs.addTab(self.telemetry, "טלמטריה")
         self.tabs.addTab(self.video, "מצלמה")  # opened when video starts
         self.mesh_tab = scrollable(self.mesh)
@@ -402,6 +403,22 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("הפקודה נשלחה דרך LoRa - התוצאה תופיע בלשונית LoRa", 10000)
         self.refresh()
 
+    def _mesh_shutdown(self, target: str) -> None:
+        why = self.ctl.mesh_shutdown_ready(target)
+        if why:
+            QMessageBox.warning(self, "LoRa", f"לא ניתן לכבות: {why}")
+            return
+        o = self.ctl.store.get("mesh.telem")
+        age = None if o is None else time.monotonic() - o.t_mono
+        if not confirm_shutdown(self, target, o.value if o else None, age, self.ctl.lora_only):
+            return
+        err = self.ctl.mesh_shutdown(target)
+        if err:
+            QMessageBox.warning(self, "LoRa", f"הכיבוי לא נשלח: {err}")
+        else:
+            self.statusBar().showMessage("בקשת הכיבוי נשלחה - התוצאה תופיע בלשונית LoRa", 10000)
+        self.refresh()
+
     # ------------------------------------------------------------------ callbacks
     def _on_connection_changed(self) -> None:
         if not self.ctl.connected:
@@ -503,6 +520,7 @@ class MainWindow(QMainWindow):
         self.mesh.stale_s = ctl.settings.mesh.stale_after_s
         self.mesh.update_snapshot(snap, ctl.mesh_active(), ctl.settings.mesh.enabled)
         self.mesh.set_commands_state(ctl.mesh_active(), ctl.mesh_command_ready())
+        self.mesh.set_shutdown_state({t: ctl.mesh_shutdown_ready(t) for t in ("remote", "local", "both")})
         if self._events_session is not ctl.session:
             self._events_session = ctl.session
             self._seen_events = 0

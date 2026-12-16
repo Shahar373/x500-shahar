@@ -237,3 +237,38 @@ def test_checks_view_lora_rows_only_in_lora_only_mode(app):
     assert cv._items["pi.cpu"].isHidden() and not cv._items["lora.gps"].isHidden()
     cv.update_results(rows)
     assert "lora.gps" not in cv._items and not cv._items["pi.cpu"].isHidden()
+
+
+def test_lora_shutdown_buttons(app, tmp_path, monkeypatch):
+    from x500fs.settings import SettingsStore
+    from x500fs.ui import main_window as mw
+
+    store = SettingsStore(tmp_path / "cfg")
+    s = store.load()
+    s.simulation = True
+    s.mesh.enabled = True
+    s.reports_dir = str(tmp_path / "reports")
+    store.save(s)
+    w = mw.MainWindow(store)
+    w.show()
+    w.refresh()
+    assert not any(b.isEnabled() for b in w.mesh.shutdown_buttons.values())
+    w._connect_lora_only()
+    try:
+        w.refresh()
+        assert all(b.isEnabled() for b in w.mesh.shutdown_buttons.values())
+        asked = []
+        monkeypatch.setattr(mw, "confirm_shutdown", lambda *a: asked.append(a[1:]) or False)
+        w._mesh_shutdown("both")
+        assert asked and asked[0][0] == "both" and asked[0][3] is True      # lora_only warning passed on
+        assert w.ctl.store.get("mesh.admin") is None                         # cancelled: nothing sent
+        monkeypatch.setattr(mw, "confirm_shutdown", lambda *a: True)
+        w._mesh_shutdown("remote")
+        end = time.monotonic() + 10
+        while time.monotonic() < end and "בוצע" not in w.mesh._vals["admin"].text():
+            pump(app, 0.2)
+            w.refresh()
+        assert "בוצע" in w.mesh._vals["admin"].text()
+    finally:
+        w.ctl.disconnect()
+        w.close()

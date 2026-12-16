@@ -36,12 +36,14 @@ MAX_FRAME = 512
 BROADCAST = 0xFFFFFFFF
 PORT_TEXT = 1
 PORT_ROUTING = 5
+PORT_ADMIN = 6
 PORT_PRIVATE = 256
 
 ROUTING_ERRORS = {
     0: "NONE", 1: "NO_ROUTE", 2: "GOT_NAK", 3: "TIMEOUT", 4: "NO_INTERFACE", 5: "MAX_RETRANSMIT",
     6: "NO_CHANNEL", 7: "TOO_LARGE", 8: "NO_RESPONSE", 9: "DUTY_CYCLE_LIMIT", 32: "BAD_REQUEST",
-    33: "NOT_AUTHORIZED", 34: "PKI_FAILED", 35: "PKI_UNKNOWN_PUBKEY",
+    33: "NOT_AUTHORIZED", 34: "PKI_FAILED", 35: "PKI_UNKNOWN_PUBKEY", 36: "ADMIN_BAD_SESSION_KEY",
+    37: "ADMIN_PUBLIC_KEY_UNAUTHORIZED", 38: "RATE_LIMIT_EXCEEDED", 39: "PKI_SEND_FAIL_PUBLIC_KEY",
 }
 
 
@@ -165,8 +167,9 @@ def _i32(v) -> int | None:
 
 
 def encode_packet(payload: bytes, *, to: int = BROADCAST, channel: int = 0, portnum: int = PORT_PRIVATE,
-                  packet_id: int = 0, want_ack: bool = False, hop_limit: int = 3) -> bytes:
-    data = f_varint(1, portnum) + f_bytes(2, payload)
+                  packet_id: int = 0, want_ack: bool = False, hop_limit: int = 3, want_response: bool = False,
+                  pki_encrypted: bool = False) -> bytes:
+    data = f_varint(1, portnum) + f_bytes(2, payload) + (f_varint(3, 1) if want_response else b"")
     mp = f_fixed32(2, to) + (f_varint(3, channel) if channel else b"") + f_bytes(4, data)
     if packet_id:
         mp += f_fixed32(6, packet_id)
@@ -174,7 +177,30 @@ def encode_packet(payload: bytes, *, to: int = BROADCAST, channel: int = 0, port
         mp += f_varint(9, hop_limit)
     if want_ack:
         mp += f_varint(10, 1)
+    if pki_encrypted:
+        mp += f_varint(17, 1)
     return f_bytes(1, mp)          # ToRadio.packet
+
+
+# AdminMessage (admin.proto). Only what the shutdown buttons need.
+ADMIN_SESSIONKEY_CONFIG = 8
+
+
+def encode_admin_session_key_request() -> bytes:
+    """AdminMessage.get_config_request = SESSIONKEY_CONFIG: any admin reply carries session_passkey."""
+    return f_varint(5, ADMIN_SESSIONKEY_CONFIG)
+
+
+def encode_admin_shutdown(seconds: int, passkey: bytes | None) -> bytes:
+    return f_varint(98, seconds) + (f_bytes(101, passkey) if passkey else b"")
+
+
+def decode_admin_passkey(payload: bytes) -> bytes | None:
+    try:
+        v = _first(parse_fields(payload), 101)
+    except ValueError:
+        return None
+    return v if isinstance(v, bytes) and v else None
 
 
 def encode_want_config(config_id: int) -> bytes:
@@ -447,6 +473,7 @@ class MeshRadio:
                  on_packet: Callable[[RxPacket], None],
                  on_status: Callable[[dict], None] | None = None,
                  on_routing: Callable[[int, int], None] | None = None,
+                 on_admin: Callable[[RxPacket], None] | None = None,
                  heartbeat_s: float = 60.0, config_timeout_s: float = 15.0,
                  reconnect_min_s: float = 1.0, reconnect_max_s: float = 10.0,
                  hop_limit: int = 3, name: str = "mesh-radio"):
@@ -454,6 +481,7 @@ class MeshRadio:
         self.on_packet = on_packet
         self.on_status = on_status
         self.on_routing = on_routing
+        self.on_admin = on_admin
         self.heartbeat_s = heartbeat_s
         self.config_timeout_s = config_timeout_s
         self.reconnect_min_s = reconnect_min_s
@@ -519,6 +547,18 @@ class MeshRadio:
         data = frame(encode_packet(payload, to=to, channel=channel, packet_id=pid, want_ack=want_ack,
                                    hop_limit=self.hop_limit))
         self._write(data)
+        self.tx_packets += 1
+        return pid
+
+    def send_admin(self, admin: bytes, *, to: int, channel: int = 0) -> int:
+        """Send one AdminMessage (ADMIN_APP). The firmware PKI-encrypts it to a remote node, which only
+        obeys if our public key is in its security.admin_key list. Returns the packet id."""
+        if not self.ready or self._stream is None:
+            raise ConnectionError(f"LoRa radio not ready ({self.state})")
+        pid = random.randint(1, 0xFFFFFFFE)
+        self._write(frame(encode_packet(admin, to=to, channel=channel, portnum=PORT_ADMIN, packet_id=pid,
+                                        want_ack=True, want_response=True, pki_encrypted=True,
+                                        hop_limit=self.hop_limit)))
         self.tx_packets += 1
         return pid
 
@@ -605,6 +645,11 @@ class MeshRadio:
                     self.on_routing(p.request_id, -1 if err is None else err)
                 except Exception:  # noqa: BLE001
                     log.exception("routing callback failed")
+            elif p.portnum == PORT_ADMIN and self.on_admin:
+                try:
+                    self.on_admin(p)
+                except Exception:  # noqa: BLE001
+                    log.exception("admin callback failed")
             elif p.portnum == PORT_PRIVATE and self.state == "ready":
                 self.rx_private += 1
                 try:

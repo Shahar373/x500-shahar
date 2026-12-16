@@ -6,6 +6,7 @@ Observation keys (all with the store's origin, live or simulation):
 * ``mesh.telem``  - last authenticated telemetry from the Pi (+ RSSI/SNR/hops)
 * ``mesh.stats``  - counters: received, lost (sequence gaps), bad tags, ...
 * ``mesh.cmd``    - the last command and its progress/results
+* ``mesh.admin``  - the last T-Echo shutdown request (Meshtastic admin, not x500-mesh)
 
 Nothing here reaches MAVLink on the laptop. A command is a signed LoRa packet;
 the Pi decides, executes and answers.
@@ -54,6 +55,10 @@ class MeshGround:
         self._status_req: dict[int, float] = {}
         self._cmd: dict | None = None
         self._radio_state: str | None = None
+        self._admin: dict | None = None
+        self.admin_timeout_s = 45.0
+        self.shutdown_delay_s = 5
+        self.local_fallback_s = 4.0
 
     # ------------------------------------------------------------------
     def _put(self, key, value) -> None:
@@ -63,7 +68,7 @@ class MeshGround:
         self._put("mesh.stats", dict(self.stats))
         self._put("mesh.radio", {"state": "connecting"})
         self.radio = self.radio_factory(on_packet=self._on_packet, on_status=self._on_status,
-                                        on_routing=self._on_routing)
+                                        on_routing=self._on_routing, on_admin=self._on_admin)
         self.radio.start()
 
     def stop(self) -> None:
@@ -169,6 +174,8 @@ class MeshGround:
         self.session.event(lvl, "lora", f"פקודה {c['cmd_name']}: {r.result_name} {r.text}".strip())
 
     def _on_routing(self, request_id: int, err: int) -> None:
+        if self._admin_routing(request_id, err):
+            return
         with self._lock:
             c = self._cmd
             if c is None or c.get("packet_id") != request_id:
@@ -258,6 +265,175 @@ class MeshGround:
         return counter
 
 
+    # ------------------------------------------------------------------ T-Echo shutdown (Meshtastic admin)
+    # Remote: ask the drone's T-Echo for an admin session key, then send shutdown_seconds with it. The
+    # drone unit obeys only if the laptop T-Echo's public key is in its security.admin_key list.
+    # Local: the T-Echo on this laptop's serial port always obeys its own serial client.
+    def shutdown_target_node(self, target: str) -> int | None:
+        if target == "remote":
+            return None if self.dest == mt.BROADCAST else self.dest
+        return getattr(self.radio, "my_node", None)
+
+    def shutdown_ready(self, target: str) -> str | None:
+        r = self.radio
+        if r is None or not r.ready:
+            return "מכשיר ה-LoRa במחשב לא מוכן"
+        if self.shutdown_target_node(target) is None:
+            return ("לא הוגדר יעד LoRa (הגדרות → LoRa → יעד) - צריך את מזהה ה-T-Echo ברחפן" if target == "remote"
+                    else "מזהה ה-T-Echo המקומי עוד לא ידוע")
+        with self._lock:
+            a = self._admin
+            if a is not None and not a.get("final"):
+                return "בקשת כיבוי קודמת עדיין בתהליך"
+        return None
+
+    def shutdown(self, targets: tuple[str, ...]) -> None:
+        """Shut down T-Echos in order ('remote' then 'local'). A failed step stops the rest."""
+        if not targets or any(t not in ("remote", "local") for t in targets):
+            raise ValueError(f"bad shutdown targets {targets!r}")
+        why = self.shutdown_ready(targets[0])
+        if why:
+            raise RuntimeError(why)
+        with self._lock:
+            self._admin = {"queue": list(targets[1:]), "history": []}
+        self._admin_start(targets[0])
+
+    def _admin_snapshot(self) -> dict:
+        a = self._admin or {}
+        return {k: v for k, v in a.items() if k not in ("passkey", "queue", "timer")} | {
+            "pending": list(a.get("queue") or [])}
+
+    def _admin_publish(self) -> None:
+        with self._lock:
+            snap = self._admin_snapshot()
+        self._put("mesh.admin", snap)
+
+    def _admin_start(self, target: str) -> None:
+        node = self.shutdown_target_node(target)
+        name = "T-Echo ברחפן" if target == "remote" else "T-Echo במחשב"
+        with self._lock:
+            a = self._admin
+            gen = a.get("gen", 0) + 1
+            a.update(target=target, target_name=name, node=mt.node_str(node), node_num=node, state="requesting_key",
+                     final=False, error=None, started_wall=time.time(), key_pid=None, shutdown_pid=None,
+                     passkey=None, gen=gen)
+        self._admin_publish()
+        self.session.event("warning", "lora", f"מבקש לכבות את ה-{name} ({mt.node_str(node)})")
+        timers = [threading.Timer(self.admin_timeout_s, self._admin_timeout, args=(gen,))]
+        if target == "local":
+            timers.append(threading.Timer(self.local_fallback_s, self._admin_local_fallback, args=(gen,)))
+        for t in timers:
+            t.daemon = True
+            t.start()
+        try:
+            pid = self.radio.send_admin(mt.encode_admin_session_key_request(), to=node)
+        except (ConnectionError, OSError, AttributeError) as e:
+            self._admin_finish(False, f"השליחה נכשלה: {e}")
+            return
+        with self._lock:
+            if self._admin is a and a["state"] == "requesting_key" and a["key_pid"] is None:
+                a["key_pid"] = pid
+
+    def _on_admin(self, p: mt.RxPacket) -> None:
+        passkey = mt.decode_admin_passkey(p.payload)
+        with self._lock:
+            a = self._admin
+            if a is None or a.get("final") or a.get("state") != "requesting_key" or passkey is None:
+                return
+            if p.from_node != a.get("node_num") and not (p.request_id and p.request_id == a.get("key_pid")):
+                return
+        self._admin_send_shutdown(a, passkey)
+
+    def _admin_local_fallback(self, gen: int) -> None:
+        # The local serial client is trusted by the firmware; if no session key came back, send without one.
+        with self._lock:
+            a = self._admin
+            if a is None or a.get("final") or a.get("gen") != gen or a.get("state") != "requesting_key":
+                return
+        self._admin_send_shutdown(a, None)
+
+    def _admin_send_shutdown(self, a: dict, passkey: bytes | None) -> None:
+        with self._lock:
+            if self._admin is not a or a.get("final") or a.get("state") != "requesting_key":
+                return
+            a["state"] = "sending_shutdown"
+            node = a["node_num"]
+        self._admin_publish()
+        try:
+            pid = self.radio.send_admin(mt.encode_admin_shutdown(self.shutdown_delay_s, passkey), to=node)
+        except (ConnectionError, OSError, AttributeError) as e:
+            self._admin_finish(False, f"שליחת פקודת הכיבוי נכשלה: {e}")
+            return
+        with self._lock:
+            if self._admin is not a or a.get("final"):
+                return
+            a["shutdown_pid"] = pid
+            local = a["target"] == "local"
+        if local:
+            # The local node does not acknowledge its own serial client; the frame is on the device.
+            self._admin_finish(True, f"נשלח. המכשיר יכבה בעוד {self.shutdown_delay_s} שניות")
+
+    def _admin_routing(self, request_id: int, err: int) -> bool:
+        with self._lock:
+            a = self._admin
+            if a is None or a.get("final") or request_id not in (a.get("key_pid"), a.get("shutdown_pid")):
+                return False
+            is_shutdown = request_id == a.get("shutdown_pid")
+        if err != 0:
+            self._admin_finish(False, _admin_error_text(err))
+        elif is_shutdown:
+            self._admin_finish(True, f"אושר. יכבה בעוד {self.shutdown_delay_s} שניות")
+        return True
+
+    def _admin_timeout(self, gen: int) -> None:
+        with self._lock:
+            a = self._admin
+            if a is None or a.get("final") or a.get("gen") != gen:
+                return
+            stage = a.get("state")
+        self._admin_finish(False, "לא התקבלה תשובה מה-T-Echo ברחפן (כבוי, מחוץ לטווח, או שלא מכיר את המפתח הציבורי של המחשב)"
+                           if stage == "requesting_key" else "לא התקבל אישור לפקודת הכיבוי (ייתכן שהמכשיר כבר כבה)")
+
+    def _admin_finish(self, ok: bool, text: str) -> None:
+        with self._lock:
+            a = self._admin
+            if a is None or a.get("final"):
+                return
+            a.update(state="done" if ok else "failed", final=True, error=None if ok else text, result=text,
+                     passkey=None)
+            a["history"] = a.get("history", []) + [{"target": a["target"], "ok": ok, "text": text}]
+            nxt = a["queue"].pop(0) if ok and a.get("queue") else None
+            if not ok:
+                a["queue"] = []
+            name = a["target_name"]
+        self.session.event("info" if ok else "warning", "lora", f"כיבוי {name}: {text}")
+        self._admin_publish()
+        if nxt:
+            why = self.shutdown_ready(nxt)
+            if why:
+                with self._lock:
+                    a["history"].append({"target": nxt, "ok": False, "text": why})
+                self._admin_publish()
+                return
+            self._admin_start(nxt)
+
+
+def _admin_error_text(err: int) -> str:
+    name = mt.ROUTING_ERRORS.get(err, str(err))
+    hint = {
+        33: "ה-T-Echo ברחפן סירב: המפתח הציבורי של המחשב לא מוגדר אצלו כ-admin_key",
+        37: "ה-T-Echo ברחפן סירב: המפתח הציבורי של המחשב לא מוגדר אצלו כ-admin_key",
+        35: "ה-T-Echo במחשב לא מכיר את המפתח הציבורי של היעד (חכה שיופיע ברשימת הצמתים ונסה שוב)",
+        34: "הצפנת PKI נכשלה",
+        36: "מפתח הסשן פג או שגוי - נסה שוב",
+        39: "ה-T-Echo במחשב לא מכיר את המפתח הציבורי של היעד",
+        3: "אין אישור מסירה (מחוץ לטווח או כבוי)",
+        5: "אין אישור מסירה (מחוץ לטווח או כבוי)",
+        9: "מגבלת duty cycle - נסה שוב בעוד דקה",
+    }.get(err)
+    return f"{hint} ({name})" if hint else f"נכשל ({name})"
+
+
 # ---------------------------------------------------------------------------- simulation
 class SimMeshRadio:
     """Stands in for the laptop's T-Echo AND the Pi's x500-mesh in simulation mode.
@@ -267,8 +443,10 @@ class SimMeshRadio:
     still goes through MeshGround's verification path.
     """
 
+    my_node = 0x51A0001
+
     def __init__(self, store: ObservationStore, key: bytes, *, on_packet, on_status, on_routing=None,
-                 interval_s: float = 5.0):
+                 on_admin=None, interval_s: float = 5.0):
         if not store.simulated:
             raise ValueError("SimMeshRadio requires a simulation store")
         self.store = store
@@ -276,6 +454,9 @@ class SimMeshRadio:
         self.on_packet = on_packet
         self.on_status = on_status
         self.on_routing = on_routing
+        self.on_admin = on_admin
+        self.admin_log: list[dict] = []
+        self._calls: list[tuple[float, Callable[[], None]]] = []
         self.interval_s = interval_s
         self.state = "stopped"
         self.sid = proto.new_session_id()
@@ -325,6 +506,24 @@ class SimMeshRadio:
             self._pending.append((time.monotonic() + 1.5, pid, payload))
         return pid
 
+    def send_admin(self, admin: bytes, *, to: int, channel: int = 0) -> int:
+        """Answers like a T-Echo whose admin_key holds our public key. Nothing is switched off."""
+        pid = (int(time.monotonic() * 1000) + 7) & 0xFFFFFFFF or 1
+        f = mt.parse_fields(admin)
+        self.admin_log.append({"to": to, "fields": sorted(f)})
+        due = time.monotonic() + 1.0
+        if 5 in f and self.on_admin:
+            reply = mt.RxPacket(to, self.my_node, 0, mt.PORT_ADMIN, mt.f_bytes(101, b"SIM-passkey-0001"),
+                                None, pid, 6.5, -92, 3, 3)
+            cb = self.on_admin
+            with self._lock:
+                self._calls.append((due, lambda: cb(reply)))
+        elif 98 in f and self.on_routing and to != self.my_node:
+            cb = self.on_routing
+            with self._lock:
+                self._calls.append((due, lambda: cb(pid, 0)))
+        return pid
+
     def _deliver(self, pid: int, payload: bytes) -> None:
         try:
             pkt = proto.unpack(self.key, payload)
@@ -354,6 +553,10 @@ class SimMeshRadio:
             with self._lock:
                 due = [x for x in self._pending if x[0] <= now]
                 self._pending = [x for x in self._pending if x[0] > now]
+                calls = [c for t, c in self._calls if t <= now]
+                self._calls = [x for x in self._calls if x[0] > now]
             for _, pid, payload in due:
                 self._deliver(pid, payload)
+            for c in calls:
+                c()
             self._stop.wait(0.2)

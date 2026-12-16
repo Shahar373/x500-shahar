@@ -688,3 +688,160 @@ def test_lora_only_report_is_marked(tmp_path):
         ctl.disconnect()
     assert "חיבור LoRa בלבד" in hp.read_text(encoding="utf-8")
     assert '"lora_only": true' in jp.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------- T-Echo shutdown (admin)
+def test_admin_packet_encoding_and_dispatch():
+    pkt = mt.parse_fields(mt.encode_packet(b"x", to=0x74412A6E, portnum=mt.PORT_ADMIN, packet_id=5,
+                                           want_ack=True, want_response=True, pki_encrypted=True))
+    mp = mt.parse_fields(pkt[1][-1])
+    data = mt.parse_fields(mp[4][-1])
+    assert mp[17] == [1] and mp[10] == [1] and data[1] == [mt.PORT_ADMIN] and data[3] == [1]
+    plain = mt.parse_fields(mt.parse_fields(mt.encode_packet(b"x"))[1][-1])
+    assert 17 not in plain and 3 not in mt.parse_fields(plain[4][-1])
+    assert mt.parse_fields(mt.encode_admin_session_key_request()) == {5: [8]}
+    sd = mt.parse_fields(mt.encode_admin_shutdown(5, b"K" * 8))
+    assert sd[98] == [5] and sd[101] == [b"K" * 8]
+    assert 101 not in mt.parse_fields(mt.encode_admin_shutdown(5, None))
+    assert mt.decode_admin_passkey(mt.f_bytes(6, b"") + mt.f_bytes(101, b"pk")) == b"pk"
+    assert mt.decode_admin_passkey(b"\xff") is None
+
+    got = []
+    r = mt.MeshRadio(lambda: None, on_packet=lambda p: got.append(("private", p)),
+                     on_admin=lambda p: got.append(("admin", p)))
+    data = mt.f_varint(1, mt.PORT_ADMIN) + mt.f_bytes(2, mt.f_bytes(101, b"pk")) + mt.f_fixed32(6, 77)
+    r._handle(mt.f_bytes(2, mt.f_fixed32(1, 0x74412A6E) + mt.f_bytes(4, data)))
+    assert [k for k, _ in got] == ["admin"] and got[0][1].request_id == 77
+
+
+class AdminRadio:
+    """A ready local T-Echo that records admin sends; the test plays the other side."""
+
+    def __init__(self, **cb):
+        self.cb = cb
+        self.ready = True
+        self.my_node = 0x65D836D6
+        self.sent: list[tuple[int, int, dict]] = []
+        self.pid = 100
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def send_admin(self, admin, *, to, channel=0):
+        self.pid += 1
+        self.sent.append((self.pid, to, mt.parse_fields(admin)))
+        return self.pid
+
+
+DRONE_TECHO = 0x74412A6E
+
+
+def _admin_ground(**kw):
+    store = ObservationStore(simulated=False)
+    radios = []
+
+    def factory(**cb):
+        radios.append(AdminRadio(**cb))
+        return radios[-1]
+    g = MeshGround(store, SessionLog(), key=None, radio_factory=factory, dest=DRONE_TECHO, **kw)
+    g.start()
+    return g, radios[0], store
+
+
+def _reply_passkey(g, frm, request_id, key=b"session-key"):
+    g._on_admin(mt.RxPacket(frm, 0, 0, mt.PORT_ADMIN, mt.f_bytes(101, key), None, request_id,
+                            None, None, None, None))
+
+
+def test_remote_shutdown_uses_session_key_and_waits_for_ack():
+    g, r, store = _admin_ground()
+    assert g.shutdown_ready("remote") is None
+    g.shutdown(("remote",))
+    pid, to, f = r.sent[-1]
+    assert to == DRONE_TECHO and f == {5: [8]}
+    assert store.get("mesh.admin").value["state"] == "requesting_key"
+    assert g.shutdown_ready("remote") == "בקשת כיבוי קודמת עדיין בתהליך"
+    _reply_passkey(g, 0x12345678, 999)            # someone else's answer is ignored
+    assert len(r.sent) == 1
+    _reply_passkey(g, DRONE_TECHO, pid)
+    pid2, to2, f2 = r.sent[-1]
+    assert to2 == DRONE_TECHO and f2[98] == [5] and f2[101] == [b"session-key"]
+    assert store.get("mesh.admin").value["state"] == "sending_shutdown"
+    g._on_routing(pid2, 0)
+    a = store.get("mesh.admin").value
+    assert a["state"] == "done" and a["final"] and "passkey" not in a
+    assert g.shutdown_ready("remote") is None
+
+
+def test_remote_shutdown_refused_without_admin_key():
+    g, r, store = _admin_ground()
+    g.shutdown(("remote", "local"))
+    _reply_passkey(g, DRONE_TECHO, r.sent[-1][0])
+    g._on_routing(r.sent[-1][0], 37)
+    a = store.get("mesh.admin").value
+    assert a["state"] == "failed" and "admin_key" in a["error"] and "ADMIN_PUBLIC_KEY_UNAUTHORIZED" in a["error"]
+    assert a["pending"] == [] and len(r.sent) == 2     # the local unit is not switched off after a failure
+
+
+def test_both_switches_off_remote_then_local_with_fallback():
+    g, r, store = _admin_ground()
+    g.local_fallback_s = 0.1
+    g.shutdown(("remote", "local"))
+    assert store.get("mesh.admin").value["pending"] == ["local"]
+    _reply_passkey(g, DRONE_TECHO, r.sent[-1][0])
+    g._on_routing(r.sent[-1][0], 0)
+    assert r.sent[-1][1] == r.my_node and r.sent[-1][2] == {5: [8]}
+    # The local node gave no session key: after the fallback delay it is told without one.
+    assert wait_for(lambda: len(r.sent) == 4, 3)
+    _, to, f = r.sent[-1]
+    assert to == r.my_node and f == {98: [5]}
+    a = store.get("mesh.admin").value
+    assert a["target"] == "local" and a["state"] == "done"
+    assert [h["ok"] for h in a["history"]] == [True, True]
+
+
+def test_remote_shutdown_times_out():
+    g, r, store = _admin_ground()
+    g.admin_timeout_s = 0.2
+    g.shutdown(("remote",))
+    assert wait_for(lambda: store.get("mesh.admin").value["state"] == "failed", 3)
+    assert "לא התקבלה תשובה" in store.get("mesh.admin").value["error"]
+
+
+def test_remote_shutdown_needs_a_destination_node():
+    store = ObservationStore(simulated=False)
+    g = MeshGround(store, SessionLog(), key=None, radio_factory=lambda **cb: AdminRadio(**cb))
+    g.start()
+    assert "יעד" in g.shutdown_ready("remote")
+    assert g.shutdown_ready("local") is None
+
+
+def test_shutdown_refused_while_armed_and_works_in_simulation(tmp_path):
+    from x500fs.controller import Controller
+    from x500fs.settings import SettingsStore
+
+    st = SettingsStore(tmp_path)
+    s = st.load()
+    s.simulation = True
+    s.mesh.enabled = True
+    st.save(s)
+    ctl = Controller(st)
+    assert "לא פעיל" in ctl.mesh_shutdown_ready("remote")
+    ctl.connect()
+    try:
+        assert wait_for(lambda: ctl.store.get("mesh.telem"), 10)
+        t = dict(ctl.store.get("mesh.telem").value)
+        ctl.store.put("mesh.telem", dict(t, armed=True), "SIM LoRa", simulated=True)
+        assert "חמוש או באוויר" in ctl.mesh_shutdown_ready("both")
+        assert ctl.mesh_shutdown_ready("local") is None
+        ctl.store.put("mesh.telem", dict(t, armed=False, landed_state=1), "SIM LoRa", simulated=True)
+        assert wait_for(lambda: ctl.mesh_shutdown_ready("both") is None, 5)
+        assert ctl.mesh_shutdown("both") is None
+        a = wait_for(lambda: (o := ctl.store.get("mesh.admin")) and o.value.get("target") == "local"
+                     and o.value.get("final") and o.value, 10)
+        assert a["state"] == "done" and [h["ok"] for h in a["history"]] == [True, True]
+    finally:
+        ctl.disconnect()

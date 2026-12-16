@@ -53,6 +53,7 @@ def telem_summary(t: dict, age: float | None) -> str:
 class MeshPanel(QWidget):
     status_requested = Signal()
     command_requested = Signal(int, float)   # cmd, altitude (m; 0 when not used)
+    shutdown_requested = Signal(str)         # 'remote' | 'local' | 'both'
 
     FIELDS = [
         ("radio", "מכשיר LoRa במחשב"),
@@ -68,6 +69,7 @@ class MeshPanel(QWidget):
         ("cell", "סלולר: LTE / Tailscale / Mission Planner"),
         ("pi", "Pi"),
         ("cmd", "פקודה אחרונה"),
+        ("admin", "כיבוי T-Echo"),
     ]
 
     def __init__(self, parent=None):
@@ -128,6 +130,24 @@ class MeshPanel(QWidget):
         self.cmd_note.setObjectName("disclaimer")
         bl.addWidget(self.cmd_note, 3, 0, 1, 3)
 
+        sbox = QGroupBox("כיבוי מכשירי ה-LoRa (T-Echo)")
+        sl = QGridLayout(sbox)
+        self.shutdown_buttons: dict[str, QPushButton] = {}
+        for i, (target, text, tip) in enumerate((
+                ("remote", "כבה T-Echo ברחפן", "פקודת ניהול של Meshtastic. עובדת רק אם המפתח הציבורי של "
+                                                "ה-T-Echo במחשב מוגדר כ-admin_key ב-T-Echo ברחפן"),
+                ("local", "כבה T-Echo במחשב", "מכבה את המכשיר שמחובר ליציאה הטורית של המחשב"),
+                ("both", "כבה את שניהם", "קודם את זה שברחפן, ואם אישר - את זה שבמחשב"))):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _=False, t=target: self.shutdown_requested.emit(t))
+            sl.addWidget(b, 0, i)
+            self.shutdown_buttons[target] = b
+        self.shutdown_note = QLabel("")
+        self.shutdown_note.setWordWrap(True)
+        self.shutdown_note.setObjectName("disclaimer")
+        sl.addWidget(self.shutdown_note, 1, 0, 1, 3)
+
         note = QLabel("גיבוי לתקשורת הסלולרית: LoRa מעביר טלמטריה מצומצמת (כל ~10 שניות) ופקודות בודדות, לא MAVLink מלא. "
                       "Mission Planner נשאר תחנת הקרקע הראשית. ערכים ישנים מסומנים באפור.")
         note.setObjectName("disclaimer")
@@ -141,6 +161,7 @@ class MeshPanel(QWidget):
         btns.addWidget(self.btn_map)
         lay.addLayout(btns)
         lay.addWidget(box)
+        lay.addWidget(sbox)
         lay.addStretch(1)
         lay.addWidget(note)
         self.stale_s = 35.0
@@ -165,6 +186,12 @@ class MeshPanel(QWidget):
         for b in self.cmd_buttons.values():
             b.setEnabled(why is None)
         self.cmd_note.setText("" if why is None else f"פקודות לא זמינות: {why}")
+
+    def set_shutdown_state(self, why: dict[str, str | None]) -> None:
+        for target, b in self.shutdown_buttons.items():
+            b.setEnabled(why.get(target) is None)
+        reasons = {w for w in why.values() if w}
+        self.shutdown_note.setText("" if not reasons else "לא זמין: " + " · ".join(sorted(reasons)))
 
     def update_snapshot(self, snap: Snapshot, active: bool, configured: bool = True) -> None:
         now = snap.now_mono
@@ -264,6 +291,26 @@ class MeshPanel(QWidget):
             self._set("cmd", txt)
         else:
             self._set("cmd", "—")
+        a = snap.get("mesh.admin")
+        self._set("admin", admin_summary(a.value) if a and isinstance(a.value, dict) else "—")
+
+
+ADMIN_STATES = {"requesting_key": "מבקש מפתח סשן", "sending_shutdown": "שולח פקודת כיבוי", "done": "בוצע",
+                "failed": "נכשל"}
+
+
+def admin_summary(v: dict) -> str:
+    txt = f"{v.get('target_name', '?')} {_ltr(v.get('node') or '?')} · {ADMIN_STATES.get(v.get('state'), v.get('state'))}"
+    if v.get("result"):
+        txt += f" · {v['result']}"
+    if v.get("pending"):
+        txt += " · הבא בתור: T-Echo במחשב"
+    for h in v.get("history") or []:
+        if h.get("target") == "local" and v.get("target") != "local" and not h.get("ok"):
+            txt += f" · T-Echo במחשב: {h.get('text')}"
+    if v.get("started_wall"):
+        txt += f" · {time.strftime('%H:%M:%S', time.localtime(v['started_wall']))}"
+    return txt
 
 
 def confirm_command(parent, cmd: int, alt_m: float, telem: dict | None, telem_age: float | None) -> bool:
@@ -282,3 +329,35 @@ def confirm_command(parent, cmd: int, alt_m: float, telem: dict | None, telem_ag
     box.setDefaultButton(cancel)
     box.exec()
     return box.clickedButton() is send
+
+
+SHUTDOWN_TITLE = {"remote": "לכבות את ה-T-Echo ברחפן?", "local": "לכבות את ה-T-Echo במחשב?",
+                  "both": "לכבות את שני מכשירי ה-T-Echo?"}
+
+
+def confirm_shutdown(parent, target: str, telem: dict | None, telem_age: float | None, lora_only: bool) -> bool:
+    lines = []
+    if target in ("remote", "both"):
+        now = telem_summary(telem, telem_age) if telem else "אין טלמטריה (ה-Pi כבוי או מחוץ לטווח)"
+        lines.append(f"מצב ידוע אחרון (LoRa): {now}")
+        lines.append("ה-T-Echo ברחפן יכבה תוך כמה שניות ולא יעלה שוב עד שילחצו על הכפתור שלו או שיחברו אותו "
+                     "לחשמל מחדש. עד אז אין קישור LoRa לרחפן ו-x500-mesh ב-Pi ינסה להתחבר שוב בלי הצלחה.")
+        lines.append("הפקודה נשלחת כפקודת ניהול של Meshtastic (מוצפנת למפתח הציבורי של היעד). "
+                     "ה-T-Echo ברחפן יסרב אם המפתח הציבורי של ה-T-Echo במחשב לא מוגדר אצלו כ-admin_key.")
+    if target in ("local", "both"):
+        lines.append("ה-T-Echo במחשב יכבה, והאפליקציה תראה שהמכשיר התנתק עד שתדליק אותו שוב.")
+    if lora_only:
+        lines.append("⚠ אתה מחובר ב-LoRa בלבד: אחרי הכיבוי לא יהיה שום קישור לרחפן.")
+    if telem is None or telem_age is None or telem_age > 60:
+        if target in ("remote", "both"):
+            lines.append("ודא בעיניים שהרחפן על הקרקע ולא חמוש - אין טלמטריה טרייה שמאשרת את זה.")
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Warning)
+    box.setWindowTitle("כיבוי LoRa")
+    box.setText(SHUTDOWN_TITLE[target])
+    box.setInformativeText("\n\n".join(lines))
+    ok = box.addButton("כבה", QMessageBox.AcceptRole)
+    cancel = box.addButton("ביטול", QMessageBox.RejectRole)
+    box.setDefaultButton(cancel)
+    box.exec()
+    return box.clickedButton() is ok
